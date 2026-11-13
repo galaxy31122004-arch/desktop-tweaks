@@ -1,0 +1,50 @@
+# Runs in the background and reacts to the power source:
+#   plugged in  -> full resolution, high refresh rate, Balanced power mode
+#   on battery  -> lower resolution, 60 Hz, "Best power efficiency" power mode
+# Only acts when the power state changes, so manual changes are kept until the next plug/unplug.
+
+# ---- settings (edit here) ----
+$AC      = @{ Width = 2560; Height = 1600; Hz = 165 }
+$Battery = @{ Width = 1920; Height = 1200; Hz = 60 }    # use 1920 x 1080 for classic Full HD (16:9, may letterbox/stretch)
+
+# Windows power mode overlays: OVERLAY_SCHEME_MIN = Best power efficiency, OVERLAY_SCHEME_NONE = Balanced,
+# OVERLAY_SCHEME_HIGH = Best performance. Set to '' to leave the power mode alone.
+$BatteryPowerMode = 'OVERLAY_SCHEME_MIN'
+$ACPowerMode      = 'OVERLAY_SCHEME_NONE'
+# ------------------------------
+
+$setter = Join-Path $PSScriptRoot 'set-refresh.ps1'
+Add-Type -AssemblyName System.Windows.Forms
+
+function Set-PowerMode($mode) {
+    if ($mode) { try { powercfg /overlaysetactive $mode | Out-Null } catch {} }
+}
+
+$log = Join-Path $PSScriptRoot 'auto-refresh.log'
+function Log($msg) { try { Add-Content -Path $log -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $msg) -Encoding UTF8 } catch {} }
+
+# A power change is only marked handled once the display really is in the target mode.
+# After lid-close/sleep the display is often not ready yet, so failed attempts are retried
+# every 5 s (up to ~5 min) instead of being given up after one try.
+$last = $null
+$pending = $null; $tries = 0
+while ($true) {
+    $state = [string][System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus   # Online / Offline
+    if ($state -ne $last -and ($state -eq 'Online' -or $state -eq 'Offline')) {
+        $last = $state; $pending = $state; $tries = 0
+        Log "power: $state"
+        if ($state -eq 'Online') { Set-PowerMode $ACPowerMode } else { Set-PowerMode $BatteryPowerMode }
+    }
+    if ($pending) {
+        $t = if ($pending -eq 'Online') { $AC } else { $Battery }
+        $out = (& $setter -Width $t.Width -Height $t.Height -Hz $t.Hz) -join ' '
+        $now = (& $setter) -join ' '
+        $tries++
+        if ($now -eq "Current: $($t.Width) x $($t.Height) @ $($t.Hz) Hz") {
+            Log "ok ($tries): $out"; $pending = $null
+        } elseif ($tries -ge 60) {
+            Log "gave up after $tries tries: $out / $now"; $pending = $null
+        } elseif ($tries -eq 1) { Log "retrying: $out / $now" }
+    }
+    Start-Sleep -Seconds 5
+}

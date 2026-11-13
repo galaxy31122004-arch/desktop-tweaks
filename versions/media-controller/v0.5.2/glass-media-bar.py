@@ -1,0 +1,743 @@
+"""Glass media bar - iOS-style translucent, rounded, always-on-top media controller for Windows.
+
+Derived from MiniMediaController-Windows (GPL-3.0, https://github.com/TheQber/MiniMediaController-Windows):
+same Windows media-session / volume APIs, new Pillow-rendered UI.
+
+Usage:  pythonw glass-media-bar.py
+  - drag anywhere on the background to move
+  - click the progress bar to seek, drag the bottom slider for system volume
+  - fades in on hover, semi-transparent otherwise
+"""
+import asyncio
+import ctypes
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+import tkinter as tk
+from datetime import datetime, timezone
+from ctypes import wintypes
+
+from PIL import Image, ImageDraw, ImageFont, ImageTk
+from winsdk.windows.media.control import (
+    GlobalSystemMediaTransportControlsSessionManager as SessionManager,
+)
+
+# ---------------------------------------------------------------- single instance
+_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\GlassMediaBar")
+if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    sys.exit(0)
+
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except Exception:
+    pass
+try:
+    UI = ctypes.windll.user32.GetDpiForSystem() / 96.0
+except Exception:
+    UI = 1.0
+
+# ---------------------------------------------------------------- look
+W, H = 300, 184                  # logical size
+SS = 3                           # supersampling
+RADIUS = 28
+KEY = (1, 2, 3)                  # colour-key for the transparent corners
+KEY_HEX = "#010203"
+HERE = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_PATH = os.path.join(HERE, "settings.json")
+LOG_PATH = os.path.join(HERE, "glass-media-bar.log")
+DEFAULTS = {
+    "opacity_hover": 0.99,     # mouse over the bar
+    "opacity_idle": 0.88,      # normal, not hovered
+    "opacity_dim": 0.30,       # after being unused for `dim_after_seconds`
+    "dim_after_seconds": 6,    # set 0 to disable the extra fade
+    "collapse_after_seconds": 10,      # shrink to song title only; 0 = never
+    "agent_done_hide_minutes": 30,     # hide finished Claude/Codex sessions after this
+    "agent_running_stale_minutes": 180,  # hide "running" entries that never finished
+}
+AGENT_DIR = os.path.join(HERE, "agent-status")
+
+
+def load_settings():
+    cfg = dict(DEFAULTS)
+    try:
+        if os.path.exists(SETTINGS_PATH):
+            with open(SETTINGS_PATH, encoding="utf-8") as f:
+                cfg.update(json.load(f))
+        else:
+            with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump(DEFAULTS, f, indent=2)
+    except Exception:
+        pass
+    return cfg
+
+
+def log(msg):
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+    except Exception:
+        pass
+
+
+SETTINGS = load_settings()
+VK = {"play": 0xB3, "next": 0xB0, "prev": 0xB1}
+
+
+def press_media_key(name):
+    vk = VK[name]
+    ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
+    ctypes.windll.user32.keybd_event(vk, 0, 2, 0)
+FONT_REG = r"C:\Windows\Fonts\segoeui.ttf"
+FONT_SEMI = r"C:\Windows\Fonts\seguisb.ttf"
+FONT_CJK = r"C:\Windows\Fonts\msyh.ttc"
+
+WHITE = (255, 255, 255)
+GREY = (160, 160, 168)
+TRACK = (84, 84, 92)
+
+_font_cache = {}
+
+
+def font(path, size, text=""):
+    if any(ord(c) > 0x2E7F for c in text):
+        path = FONT_CJK
+    key = (path, size)
+    if key not in _font_cache:
+        try:
+            _font_cache[key] = ImageFont.truetype(path, size)
+        except Exception:
+            _font_cache[key] = ImageFont.load_default()
+    return _font_cache[key]
+
+
+# ---------------------------------------------------------------- volume (system master)
+class Volume:
+    def __init__(self):
+        self.ep = None
+        try:
+            from pycaw.pycaw import AudioUtilities
+            self.ep = AudioUtilities.GetSpeakers().EndpointVolume
+        except Exception:
+            try:
+                from comtypes import CLSCTX_ALL
+                from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+                dev = AudioUtilities.GetDeviceEnumerator().GetDefaultAudioEndpoint(0, 0)
+                iface = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+                self.ep = ctypes.cast(iface, ctypes.POINTER(IAudioEndpointVolume))
+            except Exception:
+                self.ep = None
+
+    def get(self):
+        try:
+            return float(self.ep.GetMasterVolumeLevelScalar())
+        except Exception:
+            return 0.5
+
+    def set(self, v):
+        try:
+            self.ep.SetMasterVolumeLevelScalar(max(0.0, min(1.0, v)), None)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- media session (background thread)
+class Media:
+    def __init__(self):
+        self.state = dict(active=False, title="", artist="", pos=0.0, dur=0.0,
+                          playing=False, stamp=time.time())
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        asyncio.set_event_loop(self.loop)
+        self.loop.create_task(self._poll())
+        self.loop.run_forever()
+
+    async def _manager(self):
+        # one shared manager for polling and commands (re-requesting it per click can hang)
+        if getattr(self, "mgr", None) is None:
+            self.mgr = await asyncio.wait_for(SessionManager.request_async(), timeout=4)
+        return self.mgr
+
+    @staticmethod
+    def pick_session(mgr):
+        """Current session, else a playing one, else any session."""
+        s = mgr.get_current_session()
+        if s:
+            return s
+        try:
+            sessions = list(mgr.get_sessions())
+        except Exception:
+            return None
+        for cand in sessions:
+            try:
+                if int(cand.get_playback_info().playback_status) == 4:
+                    return cand
+            except Exception:
+                pass
+        return sessions[0] if sessions else None
+
+    async def _poll(self):
+        misses = 0
+        last_log = None
+        while True:
+            try:
+                mgr = await self._manager()
+                s = self.pick_session(mgr)
+                misses = 0 if s else misses + 1
+                if misses >= 5:          # stale manager? get a fresh one
+                    self.mgr = None
+                    misses = 0
+                sig = (s.source_app_user_model_id if s else None)
+                if sig != last_log:
+                    log(f"session: {sig}")
+                    last_log = sig
+                if s:
+                    props = await s.try_get_media_properties_async()
+                    tl = s.get_timeline_properties()
+                    info = s.get_playback_info()
+                    playing = int(info.playback_status) == 4
+                    start = tl.start_time.total_seconds()
+                    pos = tl.position.total_seconds() - start
+                    dur = tl.end_time.total_seconds() - start
+                    if playing:  # position is a snapshot taken at last_updated_time
+                        lu = tl.last_updated_time
+                        if lu.tzinfo is None:
+                            lu = lu.replace(tzinfo=timezone.utc)
+                        pos += max(0.0, (datetime.now(timezone.utc) - lu).total_seconds())
+                    if dur > 0:
+                        pos = min(pos, dur)
+                    self.state = dict(active=True, title=props.title or "Unknown",
+                                      artist=props.artist or "", pos=pos, dur=dur,
+                                      playing=playing, stamp=time.time())
+                else:
+                    self.state = dict(active=False, title="", artist="", pos=0.0,
+                                      dur=0.0, playing=False, stamp=time.time())
+            except asyncio.TimeoutError:
+                if last_log != "TIMEOUT":
+                    log("Windows media session service did not answer (timeout)")
+                    last_log = "TIMEOUT"
+                self.mgr = None
+                self.state = dict(active=False, title="", artist="", pos=0.0,
+                                  dur=0.0, playing=False, stamp=time.time())
+            except Exception:
+                log("poll error: " + traceback.format_exc())
+                self.mgr = None
+            await asyncio.sleep(1)
+
+    def cmd(self, name, arg=None):
+        if getattr(self, "mgr", None) is None and name in VK:
+            # media service not reachable right now: send the media key straight away
+            press_media_key(name)
+            log(f"cmd {name}: media-key (service unavailable)")
+            return
+
+        async def go():
+            ok = False
+            try:
+                mgr = await self._manager()
+                s = self.pick_session(mgr)
+                if s:
+                    if name == "play":
+                        ok = await s.try_toggle_play_pause_async()
+                    elif name == "next":
+                        ok = await s.try_skip_next_async()
+                    elif name == "prev":
+                        ok = await s.try_skip_previous_async()
+                    elif name == "seek":
+                        ok = await s.try_change_playback_position_async(int(arg * 10_000_000))
+                log(f"cmd {name} -> {ok}")
+            except Exception:
+                log(f"cmd {name} error: " + traceback.format_exc())
+            if not ok and name in VK:   # session refused: fall back to the media key
+                press_media_key(name)
+                log(f"cmd {name}: media-key fallback")
+        asyncio.run_coroutine_threadsafe(go(), self.loop)
+
+
+# ---------------------------------------------------------------- rendering
+def fmt(t):
+    t = max(0, int(t))
+    return f"{t // 60}:{t % 60:02d}"
+
+
+def fit(draw, text, fnt, maxw):
+    if draw.textlength(text, font=fnt) <= maxw:
+        return text
+    while text and draw.textlength(text + "…", font=fnt) > maxw:
+        text = text[:-1]
+    return text + "…"
+
+
+# layout (logical units)
+PAD = 20
+CLOSE_C, CLOSE_R = (W - 22, 24), 11
+PROG_Y = 80
+CTRL_Y = 130
+PREV_X, PLAY_X, NEXT_X = W / 2 - 66, W / 2, W / 2 + 66
+VOL_Y = 166
+VOL_X0, VOL_X1 = 44, W - PAD
+
+
+def render(st, vol, pressed):
+    k = UI * SS
+    w, h = int(W * k), int(H * k)
+
+    def s(v):
+        return v * k
+
+    img = Image.new("RGB", (w, h), KEY)
+
+    # glass body: vertical gradient clipped to a rounded rectangle
+    grad = Image.new("RGB", (1, h))
+    top, bot = (62, 62, 70), (28, 28, 33)
+    gp = grad.load()
+    for y in range(h):
+        t = y / (h - 1)
+        gp[0, y] = tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3))
+    grad = grad.resize((w, h))
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=s(RADIUS), fill=255)
+    img.paste(grad, (0, 0), mask)
+
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([0, 0, w - 1, h - 1], radius=s(RADIUS), outline=(92, 92, 100), width=max(1, int(s(1))))
+
+    # --- title / artist
+    f_title = font(FONT_SEMI, int(s(16)), st["title"])
+    f_art = font(FONT_REG, int(s(13)), st["artist"])
+    maxw = s(W - PAD - 44)
+    if st["active"]:
+        title, artist = st["title"], st["artist"]
+    else:
+        title, artist = "Chưa phát nhạc", "Mở nhạc để điều khiển"
+    d.text((s(PAD), s(30)), fit(d, title, f_title, maxw), font=f_title, fill=WHITE, anchor="lm")
+    d.text((s(PAD), s(52)), fit(d, artist, f_art, maxw), font=f_art, fill=GREY, anchor="lm")
+
+    # --- close button
+    cx, cy = CLOSE_C
+    d.ellipse([s(cx - CLOSE_R), s(cy - CLOSE_R), s(cx + CLOSE_R), s(cy + CLOSE_R)],
+              fill=(70, 70, 78) if pressed != "close" else (110, 70, 70))
+    o = 3.6
+    lw = max(1, int(s(1.7)))
+    d.line([s(cx - o), s(cy - o), s(cx + o), s(cy + o)], fill=(215, 215, 222), width=lw)
+    d.line([s(cx - o), s(cy + o), s(cx + o), s(cy - o)], fill=(215, 215, 222), width=lw)
+
+    # --- progress
+    dur = st["dur"]
+    pos = st["pos"]
+    if st["playing"]:
+        pos += time.time() - st["stamp"]
+    if dur > 0:
+        pos = min(pos, dur)
+    frac = (pos / dur) if dur > 0 else 0.0
+    x0, x1, ph = PAD, W - PAD, 5
+    d.rounded_rectangle([s(x0), s(PROG_Y - ph / 2), s(x1), s(PROG_Y + ph / 2)], radius=s(ph / 2), fill=TRACK)
+    if frac > 0:
+        d.rounded_rectangle([s(x0), s(PROG_Y - ph / 2), s(x0 + (x1 - x0) * frac), s(PROG_Y + ph / 2)],
+                            radius=s(ph / 2), fill=WHITE)
+    f_small = font(FONT_REG, int(s(10.5)))
+    d.text((s(x0), s(PROG_Y + 14)), fmt(pos), font=f_small, fill=GREY, anchor="lm")
+    d.text((s(x1), s(PROG_Y + 14)), fmt(dur) if dur > 0 else "--:--", font=f_small, fill=GREY, anchor="rm")
+
+    # --- transport controls
+    def double_tri(cx, cy, direction, col):
+        tw, th = 13, 15
+        for off in (-tw / 2, tw / 2):
+            c = cx + off
+            if direction < 0:
+                pts = [(c - tw / 2, cy), (c + tw / 2, cy - th / 2), (c + tw / 2, cy + th / 2)]
+            else:
+                pts = [(c + tw / 2, cy), (c - tw / 2, cy - th / 2), (c - tw / 2, cy + th / 2)]
+            d.polygon([(s(px), s(py)) for px, py in pts], fill=col)
+
+    double_tri(PREV_X, CTRL_Y, -1, WHITE if pressed != "prev" else (180, 180, 188))
+    double_tri(NEXT_X, CTRL_Y, +1, WHITE if pressed != "next" else (180, 180, 188))
+
+    r = 25
+    d.ellipse([s(PLAY_X - r), s(CTRL_Y - r), s(PLAY_X + r), s(CTRL_Y + r)],
+              fill=WHITE if pressed != "play" else (205, 205, 212))
+    dark = (28, 28, 33)
+    if st["playing"]:
+        for bx in (-9, 3):
+            d.rounded_rectangle([s(PLAY_X + bx), s(CTRL_Y - 9), s(PLAY_X + bx + 6), s(CTRL_Y + 9)],
+                                radius=s(1.6), fill=dark)
+    else:
+        pts = [(PLAY_X - 6, CTRL_Y - 10), (PLAY_X - 6, CTRL_Y + 10), (PLAY_X + 11, CTRL_Y)]
+        d.polygon([(s(px), s(py)) for px, py in pts], fill=dark)
+
+    # --- volume
+    sx, sy = PAD, VOL_Y
+    d.polygon([(s(sx), s(sy - 3)), (s(sx + 4), s(sy - 3)), (s(sx + 9), s(sy - 7)),
+               (s(sx + 9), s(sy + 7)), (s(sx + 4), s(sy + 3)), (s(sx), s(sy + 3))], fill=GREY)
+    if vol > 0.05:
+        d.arc([s(sx + 7), s(sy - 6), s(sx + 17), s(sy + 6)], -55, 55, fill=GREY, width=max(1, int(s(1.5))))
+    th = 4
+    d.rounded_rectangle([s(VOL_X0), s(VOL_Y - th / 2), s(VOL_X1), s(VOL_Y + th / 2)], radius=s(th / 2), fill=TRACK)
+    vx = VOL_X0 + (VOL_X1 - VOL_X0) * vol
+    d.rounded_rectangle([s(VOL_X0), s(VOL_Y - th / 2), s(vx), s(VOL_Y + th / 2)], radius=s(th / 2), fill=WHITE)
+    d.ellipse([s(vx - 6), s(VOL_Y - 6), s(vx + 6), s(VOL_Y + 6)], fill=WHITE)
+
+    return img.resize((int(W * UI), int(H * UI)), Image.LANCZOS)
+
+
+# ---------------------------------------------------------------- compact bar + agent list
+COMPACT_H = 44
+ROW = 26
+AG_PADV = 8
+GAP = 8
+DONE_COL = (120, 220, 150)
+
+
+def read_agents():
+    """Claude/Codex sessions written by agent-status.py, oldest first."""
+    out = []
+    now = time.time()
+    done_max = float(SETTINGS["agent_done_hide_minutes"]) * 60
+    run_max = float(SETTINGS["agent_running_stale_minutes"]) * 60
+    try:
+        names = os.listdir(AGENT_DIR)
+    except OSError:
+        return out
+    for fn in names:
+        if not fn.endswith(".json"):
+            continue
+        p = os.path.join(AGENT_DIR, fn)
+        try:
+            with open(p, encoding="utf-8") as f:
+                a = json.load(f)
+        except Exception:
+            continue
+        age = now - float(a.get("ts", 0))
+        if age > (done_max if a.get("state") == "done" else run_max):
+            continue
+        a["path"] = p
+        out.append(a)
+    out.sort(key=lambda a: a.get("ts", 0))
+    return out[-6:]
+
+
+def agents_height(n):
+    return AG_PADV * 2 + n * ROW if n else 0
+
+
+def glass(w, h, radius):
+    img = Image.new("RGB", (w, h), KEY)
+    grad = Image.new("RGB", (1, h))
+    top, bot = (62, 62, 70), (28, 28, 33)
+    gp = grad.load()
+    for y in range(h):
+        t = y / max(1, h - 1)
+        gp[0, y] = tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3))
+    grad = grad.resize((w, h))
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=255)
+    img.paste(grad, (0, 0), mask)
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, outline=(92, 92, 100),
+                        width=max(1, int(UI * SS)))
+    return img, d
+
+
+def render_compact(st):
+    k = UI * SS
+    img, d = glass(int(W * k), int(COMPACT_H * k), int(COMPACT_H / 2 * k))
+    title = st["title"] if st["active"] else "Chưa phát nhạc"
+    f = font(FONT_SEMI, int(14 * k), title)
+    x = PAD
+    if st["active"]:  # small playing / paused glyph
+        cy = COMPACT_H / 2
+        if st["playing"]:
+            for bx in (0, 5):
+                d.rounded_rectangle([(x + bx) * k, (cy - 5) * k, (x + bx + 3) * k, (cy + 5) * k],
+                                    radius=k, fill=GREY)
+        else:
+            d.polygon([(x * k, (cy - 5) * k), (x * k, (cy + 5) * k), ((x + 8) * k, cy * k)], fill=GREY)
+        x += 18
+    d.text((x * k, COMPACT_H / 2 * k), fit(d, title, f, (W - x - PAD) * k), font=f, fill=WHITE, anchor="lm")
+    return img.resize((int(W * UI), int(COMPACT_H * UI)), Image.LANCZOS)
+
+
+def render_agents(agents, phase):
+    k = UI * SS
+    h = agents_height(len(agents))
+    img, d = glass(int(W * k), int(h * k), int(16 * k))
+    f_name = font(FONT_REG, int(12.5 * k))
+    f_tag = font(FONT_REG, int(10 * k))
+    for i, a in enumerate(agents):
+        cy = AG_PADV + ROW * i + ROW / 2
+        tag = "Codex" if a.get("tool") == "codex" else "Claude"
+        tw = d.textlength(tag, font=f_tag) / k
+        d.text((PAD * k, cy * k), tag, font=f_tag, fill=GREY, anchor="lm")
+        name = str(a.get("name", "?"))
+        fn = font(FONT_REG, int(12.5 * k), name) if any(ord(c) > 0x2E7F for c in name) else f_name
+        d.text(((PAD + tw + 8) * k, cy * k), fit(d, name, fn, (W - PAD * 2 - tw - 8 - 34) * k),
+               font=fn, fill=WHITE, anchor="lm")
+        rx = W - PAD
+        if a.get("state") == "done":
+            lw = max(1, int(2 * k))
+            d.line([((rx - 16) * k, cy * k), ((rx - 11) * k, (cy + 5) * k), ((rx - 2) * k, (cy - 5) * k)],
+                   fill=DONE_COL, width=lw, joint="curve")
+        else:  # three dots bouncing as a wave
+            import math
+            for j in range(3):
+                dx = rx - 22 + j * 8
+                lift = max(0.0, math.sin(phase * 2 * math.pi - j * 0.9)) * 4.5
+                r = 2.4
+                d.ellipse([(dx - r) * k, (cy - lift - r) * k, (dx + r) * k, (cy - lift + r) * k], fill=WHITE)
+    return img.resize((int(W * UI), int(h * UI)), Image.LANCZOS)
+
+
+# ---------------------------------------------------------------- app
+class App:
+    def __init__(self):
+        self.media = Media()
+        self.vol = Volume()
+        self.vol_val = self.vol.get()
+        self.drag = None
+        self.pressed = None
+        self.last_active = time.time()
+        self.compact = False
+        self.agents = []
+        self.agents_read = 0.0
+        self.top_off = 0          # logical height of the agent panel + gap above the body
+        self.body_cache = (None, None)
+        self.fix_at = 0
+
+        self.root = tk.Tk()
+        r = self.root
+        r.overrideredirect(True)
+        r.attributes("-topmost", True)
+        r.configure(bg=KEY_HEX)
+        r.attributes("-transparentcolor", KEY_HEX)
+        r.attributes("-alpha", SETTINGS["opacity_idle"])
+        self.pw, self.ph = int(W * UI), int(H * UI)
+
+        # place bottom-right of the work area
+        rect = wintypes.RECT()
+        ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(rect), 0)  # SPI_GETWORKAREA
+        x = rect.right - self.pw - int(24 * UI)
+        y = rect.bottom - self.ph - int(16 * UI)
+        r.geometry(f"{self.pw}x{self.ph}+{x}+{y}")
+        self.anchor = (x + self.pw, y + self.ph)   # bottom-right corner stays put on resize
+
+        self.label = tk.Label(r, bd=0, highlightthickness=0, bg=KEY_HEX)
+        self.label.place(x=0, y=0, relwidth=1, relheight=1)
+        self.label.bind("<Button-1>", self.on_press)
+        self.label.bind("<B1-Motion>", self.on_motion)
+        self.label.bind("<ButtonRelease-1>", self.on_release)
+        self.label.bind("<MouseWheel>", self.on_wheel)
+
+        r.update_idletasks()
+        try:  # no focus stealing, hide from Alt+Tab
+            hwnd = ctypes.windll.user32.GetParent(r.winfo_id()) or r.winfo_id()
+            ex = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+            ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex | 0x08000000 | 0x80)
+        except Exception:
+            pass
+
+        try:
+            self.hook_display_events()
+        except Exception:
+            log("hook_display_events error: " + traceback.format_exc())
+        self.draw()
+        self.tick()
+        self.fade()
+
+    # -- drawing
+    def body(self):
+        st = self.media.state
+        pos = st["pos"] + (time.time() - st["stamp"] if st["playing"] else 0)
+        key = (self.compact, st["active"], st["title"], st["artist"], st["playing"], int(pos),
+               st["dur"], round(self.vol_val, 3), self.pressed)
+        if self.body_cache[0] != key:
+            img = render_compact(st) if self.compact else render(st, self.vol_val, self.pressed)
+            self.body_cache = (key, img)
+        return self.body_cache[1]
+
+    def draw(self):
+        body = self.body()
+        if self.agents:
+            panel = render_agents(self.agents, (time.time() * 1.1) % 1.0)
+            self.top_off = agents_height(len(self.agents)) + GAP
+            gap_px = int(GAP * UI)
+            img = Image.new("RGB", (body.width, panel.height + gap_px + body.height), KEY)
+            img.paste(panel, (0, 0))
+            img.paste(body, (0, panel.height + gap_px))
+        else:
+            self.top_off = 0
+            img = body
+        if (img.width, img.height) != (self.pw, self.ph):
+            self.pw, self.ph = img.width, img.height
+            ax, ay = self.anchor
+            self.root.geometry(f"{self.pw}x{self.ph}+{ax - self.pw}+{ay - self.ph}")
+        self.photo = ImageTk.PhotoImage(img)
+        self.label.configure(image=self.photo)
+
+    def hook_display_events(self):
+        """Subclass the window proc: react only when the display or power source changes."""
+        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+                                     wintypes.WPARAM, wintypes.LPARAM)
+        u32 = ctypes.windll.user32
+        u32.SetWindowLongPtrW.restype = ctypes.c_void_p
+        u32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        u32.CallWindowProcW.restype = ctypes.c_ssize_t
+        u32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT,
+                                        wintypes.WPARAM, wintypes.LPARAM]
+        hwnd = u32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+
+        def proc(h, msg, wp, lp):
+            # WM_DISPLAYCHANGE, or WM_POWERBROADCAST + PBT_APMPOWERSTATUSCHANGE (plug/unplug)
+            if msg == 0x007E or (msg == 0x0218 and wp == 0x000A):
+                self.fix_at = time.time() + 1.5  # handled in tick(); let the switch settle
+            return u32.CallWindowProcW(self._old_proc, h, msg, wp, lp)
+
+        self._new_proc = WNDPROC(proc)  # keep a reference or it gets garbage-collected
+        self._old_proc = u32.SetWindowLongPtrW(hwnd, -4, ctypes.cast(self._new_proc, ctypes.c_void_p))
+
+    def keep_visible(self):
+        """Pull the bar back on-screen after a resolution change and re-assert topmost."""
+        try:
+            rect = wintypes.RECT()
+            ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(rect), 0)
+            ax, ay = self.root.winfo_x() + self.pw, self.root.winfo_y() + self.ph
+            self.anchor = (ax, ay)
+            m = int(8 * UI)
+            nx = min(max(ax, rect.left + self.pw + m), rect.right - m)
+            ny = min(max(ay, rect.top + self.ph + m), rect.bottom - m)
+            if (nx, ny) != (ax, ay):
+                self.anchor = (nx, ny)
+                self.root.geometry(f"+{nx - self.pw}+{ny - self.ph}")
+                log(f"moved back on-screen to {nx},{ny}")
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            # HWND_TOPMOST, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE
+            ctypes.windll.user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010)
+        except Exception:
+            log("keep_visible error: " + traceback.format_exc())
+
+    def tick(self):
+        now = time.time()
+        if now - self.agents_read >= 1.0:
+            self.agents = read_agents()
+            self.agents_read = now
+            if self.drag != "vol":
+                self.vol_val = self.vol.get()
+        if self.fix_at and now >= self.fix_at and not self.drag:
+            self.fix_at = 0
+            log("display/power change: checking position")
+            self.keep_visible()
+        self.draw()
+        running = any(a.get("state") != "done" for a in self.agents)
+        self.root.after(70 if running else 500, self.tick)
+
+    def fade(self):
+        px, py = self.root.winfo_pointerx(), self.root.winfo_pointery()
+        rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+        over = rx <= px < rx + self.pw and ry <= py < ry + self.ph
+        now = time.time()
+        if over or self.drag:
+            self.last_active = now
+        collapse = float(SETTINGS["collapse_after_seconds"])
+        if self.compact and (over or self.drag):
+            self.compact = False
+            self.draw()
+        elif not self.compact and collapse > 0 and now - self.last_active > collapse:
+            self.compact = True
+            self.draw()
+        dim_after = float(SETTINGS["dim_after_seconds"])
+        if over or self.drag:
+            target = SETTINGS["opacity_hover"]
+        elif dim_after > 0 and now - self.last_active > dim_after:
+            target = SETTINGS["opacity_dim"]
+        else:
+            target = SETTINGS["opacity_idle"]
+        cur = float(self.root.attributes("-alpha"))
+        if abs(target - cur) > 0.01:
+            self.root.attributes("-alpha", cur + (target - cur) * 0.35)
+        self.root.after(40, self.fade)
+
+    # -- interaction
+    def hit(self, x, y):
+        cx, cy = CLOSE_C
+        if (x - cx) ** 2 + (y - cy) ** 2 <= (CLOSE_R + 4) ** 2:
+            return "close"
+        for name, bx in (("prev", PREV_X), ("play", PLAY_X), ("next", NEXT_X)):
+            if (x - bx) ** 2 + (y - CTRL_Y) ** 2 <= 28 ** 2:
+                return name
+        if PAD - 6 <= x <= W - PAD + 6 and PROG_Y - 10 <= y <= PROG_Y + 10:
+            return "seek"
+        if VOL_X0 - 8 <= x <= VOL_X1 + 8 and VOL_Y - 12 <= y <= VOL_Y + 12:
+            return "vol"
+        return None
+
+    def set_vol_from(self, x):
+        self.vol_val = max(0.0, min(1.0, (x - VOL_X0) / (VOL_X1 - VOL_X0)))
+        self.vol.set(self.vol_val)
+
+    def on_press(self, e):
+        x, y = e.x / UI, e.y / UI - self.top_off
+        if y < 0:  # agent list: click a finished row to dismiss it, otherwise drag
+            i = int((y + self.top_off - AG_PADV) // ROW)
+            if 0 <= i < len(self.agents) and self.agents[i].get("state") == "done" and x > W - PAD - 30:
+                try:
+                    os.remove(self.agents[i]["path"])
+                except OSError:
+                    pass
+                self.agents = read_agents()
+                self.draw()
+                return
+            h = None
+        elif self.compact:
+            h = None
+        else:
+            h = self.hit(x, y)
+        self.pressed = h if h in ("close", "prev", "play", "next") else None
+        if h == "vol":
+            self.drag = "vol"
+            self.set_vol_from(x)
+        elif h == "seek":
+            st = self.media.state
+            if st["dur"] > 0:
+                frac = max(0.0, min(1.0, (x - PAD) / (W - 2 * PAD)))
+                self.media.cmd("seek", frac * st["dur"])
+                st["pos"], st["stamp"] = frac * st["dur"], time.time()
+        elif h is None:
+            self.drag = "move"
+            self.off = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
+        self.draw()
+
+    def on_motion(self, e):
+        self.last_active = time.time()
+        if self.drag == "vol":
+            self.set_vol_from(e.x / UI)
+            self.draw()
+        elif self.drag == "move":
+            nx, ny = e.x_root - self.off[0], e.y_root - self.off[1]
+            self.root.geometry(f"+{nx}+{ny}")
+            self.anchor = (nx + self.pw, ny + self.ph)
+
+    def on_release(self, e):
+        h = self.hit(e.x / UI, e.y / UI - self.top_off)
+        if self.pressed and h == self.pressed:
+            if self.pressed == "close":
+                self.root.destroy()
+                sys.exit(0)
+            self.media.cmd(self.pressed)
+        self.pressed = None
+        self.drag = None
+        self.draw()
+
+    def on_wheel(self, e):
+        self.vol_val = max(0.0, min(1.0, self.vol_val + (0.04 if e.delta > 0 else -0.04)))
+        self.vol.set(self.vol_val)
+        self.draw()
+
+    def run(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    App().run()

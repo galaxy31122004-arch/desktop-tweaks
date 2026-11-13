@@ -1,0 +1,44 @@
+# CHANGELOG
+
+Format: version - date - change. Newest first.
+
+## refresh-rate
+- 1.3.1 - 2026-11-11 - Moved into desktop-tweaks; launcher and Startup shortcut paths updated.
+- 1.3.0 - 2026-11-11 - Battery: 1920x1200@60 + Best power efficiency; AC: 2560x1600@165 + Balanced. Resolution support in set-refresh.ps1.
+- 1.2.0 - Auto-switching refresh rate on AC/battery, hidden launcher, Startup shortcut.
+- 1.0.0 - Manual set-refresh.ps1.
+
+## media-controller
+- 0.18.0 - 2026-11-13 - EQ profiles: chip row in the EQ panel (click = switch + load; unsaved edits dropped). Profiles with a `# locked` line (01 Yêu thích, 02 Phẳng) are defaults: sliders still preview, but Lưu is hidden and save() refuses to overwrite them; only Mới (save as a new profile). New profiles sort after the defaults and save normally. Header shows 'mặc định, khoá' / 'chưa lưu'.
+- 0.17.0 - 2026-11-13 - EQ editor rewritten as a frosted-glass panel that opens above the bar (same glass as the bar) instead of a separate Tk window: Moondrop-style vertical sliders for PRE + 8 bands (drag = gain, wheel on slider = 0.5 dB, wheel on Hz / Q = adjust, click type = cycle PK/LS/HS/LP/HP, click gain value = band on/off), mini response curve, Lưu / Mới (asks a name) / close. Live preview on the DAC, RAM only; bar never collapses while the panel is open. Old Tk window moved to archive\eq_editor-tk-window.py.
+- 0.16.0 - 2026-11-13 - EQ button moved left of 'previous' (mirrors loop): text 'EQ', white = custom profile, grey = Phẳng, faint = DAC absent; click shows 'EQ: <name>' in the artist line for 2 s. Top row keeps only the editor (sliders) button and close, so the title has its room back.
+- 0.15.1 - 2026-11-13 - EQ editor was hard to find (right-click only): visible sliders button between the EQ pill and close opens it; pill now reads 'EQ · <profile>'.
+- 0.15.0 - 2026-11-13 - EQ editor (right-click the EQ pill, new `eq_editor.py`): frequency-response graph with draggable band dots (wheel = Q), table for on/off, type (PK/LSC/HSC/LP/HP), Hz, dB, Q, plus preamp. Every change is previewed live on the DAC (RAM only, debounced). Save (old file copied to versions\eq-profiles\ with a timestamp), Save as new, Cancel restores the chosen profile. Profile loads now also set preamp (CMD 35). OFF bands kept in files. Fix: EQ worker no longer spins when a request arrives while the DAC is unplugged. Note: no saved copy of 0.14.0 (forgot the backup; 0.14.0 = 0.15.0 minus the editor).
+- 0.14.0 - 2026-11-13 - EQ pill (left of the close button) for the Moondrop DAWN PRO 2 hardware PEQ: click cycles the APO/AutoEQ .txt profiles in `eq-profiles\` (name from a `# name:` line) and loads the 8 bands into the DAC over HID via new `dawn_eq.py` (protocol and biquad maths ported from hub.moondroplab.tech, verified byte-exact). RAM only, never saved to flash. Chosen profile remembered in `eq-state.json` and re-applied when the DAC is plugged back in. Pill faint when the DAC is absent. Profiles: 01 Yêu thích (read from the DAC), 02 Phẳng.
+- 0.13.1 - 2026-11-13 - Removed auto-avoid busy background (user dropped it: it hopped between spots every few seconds). Code reverted to 0.12.0; the 0.13.0 attempt is kept in versions\media-controller\v0.13.0\.
+- 0.13.0 - 2026-11-13 - Auto-avoid busy background: every `avoid_check_seconds` (3 s) and on foreground-window change, the bar scores edge density (text/icons) under its home spot and at spots sliding along the edge (down from the top, up from the bottom, up to 45% of the screen). Moves to the nearest spot that is calm or clearly calmer (< `avoid_min_gain` x home); if none, stays home; returns home when it clears. Never moves under the mouse; dragging sets a new home. AC only (no capture on battery). Settings `avoid_*`.
+- 0.12.0 - 2026-11-13 - Loop works on the browser: players without SMTC repeat get the bar's own repeat-one (button toggles off/1); in the last ~1.6 s of the track the bar seeks back to 0:00. Players with real repeat keep off -> list -> one.
+- 0.11.2 - 2026-11-13 - Fix wrong time/duration after a track change (e.g. 2-min song shown as 4-6 min): browsers send the new title before the new timeline, so the old song's timeline was shown. Until the timeline is updated after the change (max 30 s) the bar shows --:--.
+- 0.11.1 - 2026-11-13 - Fix loop button flickering and doing nothing on the browser: browsers reply True to the repeat request but ignore it; the click is now skipped (and logged) when the player reports repeat unsupported.
+- 0.11.0 - 2026-11-13 - Loop button right of the transport controls: click cycles off -> repeat list -> repeat one (badge 1) via SMTC auto-repeat. Shown faint when the player does not support repeat (e.g. the browser session).
+- 0.10.2 - 2026-11-13 - Fix volume slider not changing anything: the audio device was bound once at start, so after switching output (e.g. plugging in DAWN PRO2 headphones) it adjusted the old device. Now re-binds to the current default output each second and on a failed set; errors are logged instead of silently ignored.
+- 0.10.1 - 2026-11-12 - Smoother running-dots animation on AC: anim_fps 8 -> 20 (battery stays 4).
+- 0.10.0 - 2026-11-12 - On battery the bar uses a plain translucent tint instead of frosted glass: no screen capture/blur at all. Setting `frosted_glass_on_battery` (default false).
+- 0.9.0 - 2026-11-12 - Collapse tucks the pill against the nearest screen edge (left/right/top/bottom of the bar's monitor work area); collapsing and expanding grow away from the nearest edge instead of always keeping the bottom-right corner fixed.
+- 0.8.0 - 2026-11-12 - Power saving: fade loop 40 ms only while fading (250 ms idle); compact view no longer redraws every second; idle tick 1 s when compact; dots animation 8 fps (4 on battery); backdrop re-capture 3 s (15 s on battery). Battery state read at start and on plug/unplug events. Measured 8.6% -> 2.2% of one core on battery with 2 running agents (AC not yet measured). Logs power mode at start.
+- 0.7.0 - 2026-11-12 - Bar is confined to the screen work area: dragging stops at the edges, and expanding near the top edge shifts it down instead of overflowing.
+- 0.6.7 - 2026-11-12 - Fix bar vanishing behind other windows: on foreground-window change (SetWinEventHook, no polling) re-assert always-on-top and un-hide/un-minimize; logs "bar lost ..." when it happens. Root bug: SetWindowPos(HWND_TOPMOST=-1) was passed as 32-bit int on x64 and silently failed since 0.5.1; argtypes now declared.
+- 0.6.6 - 2026-11-12 - Window opacity: hover 0.99 -> 0.88 (more see-through), idle 0.88 -> 0.85, dimmed 0.30 -> 0.60 (less faded).
+- 0.6.5 - 2026-11-11 - More transparent: slate tint 0.3 -> 0.18, haze 0.06 -> 0.03.
+- 0.6.4 - 2026-11-11 - Slate blue-grey glass tint (40,44,60) at 0.3, picked by the user; bright-background darkening also uses slate.
+- 0.6.3 - 2026-11-11 - Clearer glass (tint 0.15, haze 0.06) + adaptive readability: when the background is bright, the glass darkens until mean luminance is ~88 so white text stays legible.
+- 0.6.2 - 2026-11-11 - More transparent glass: grey tint 0.5 -> 0.28, haze 0.16 -> 0.10, more background colour kept.
+- 0.6.1 - 2026-11-11 - Glass back to neutral milky white-grey: background desaturated + light haze; album-art tint now off by default (`tint_from_album_art`).
+- 0.6.0 - 2026-11-11 - Real frosted glass: window excluded from capture (WDA_EXCLUDEFROMCAPTURE), screen behind it is captured every `blur_refresh_seconds`, blurred and tinted with the album-art colour. Translucent controls, top sheen, light rim. Cached glass layers and dots-only animation redraw (~9% of one core while an agent is running). Side effect: the bar no longer appears in screenshots/recordings.
+- 0.5.2 - 2026-11-11 - Replace per-second on-screen check with event hooks: pull back on-screen + re-assert topmost only on WM_DISPLAYCHANGE or power plug/unplug (WM_POWERBROADCAST).
+- 0.5.1 - 2026-11-11 - Fix bar "disappearing": every second pull it back inside the work area (resolution switch 2560x1600 -> 1920x1200 on battery left it off-screen) and re-assert always-on-top.
+- 0.5.0 - 2026-11-11 - Compact mode (song title only) after `collapse_after_seconds` idle, expands on hover. Claude/Codex session panel above the bar: wave dots = running, check = done (click check to dismiss). Fed by `agent-status.py` via UserPromptSubmit/Stop/SessionEnd hooks in ~/.claude/settings.json and ~/.codex/hooks.json.
+- 0.4.1 - 2026-11-11 - Moved into desktop-tweaks; launcher and Startup shortcut paths updated, venv still works.
+- 0.4.0 - 2026-11-11 - Glass bar: idle dimming, settings.json, log, media-key fallback, autostart. Known issue: Windows media session service timeout (see docs/known-issues.md), not yet verified working.
+- 0.1.0 - Initial iOS-style bar derived from MiniMediaController-Windows (GPL-3.0).
+

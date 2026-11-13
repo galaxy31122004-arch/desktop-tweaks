@@ -1,0 +1,10 @@
+# runtime / local-only
+**/venv/
+**/__pycache__/
+*.log
+*.zip
+media-controller/agent-status/
+media-controller/eq-state.json
+media-controller/dawn-eq-backup.json
+media-controller/orig-err.txt
+.claude/
