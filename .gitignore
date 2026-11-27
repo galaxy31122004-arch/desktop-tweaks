@@ -8,3 +8,14 @@ media-controller/eq-state.json
 media-controller/dawn-eq-backup.json
 media-controller/orig-err.txt
 .claude/
+lid-gpu-saver/LidGpuSaver.exe
+lid-gpu-saver/logs/
+lid-gpu-saver/state/
+lid-gpu-saver/work-mode.flag
+lid-gpu-saver/work-mode.off
+lid-gpu-saver/status.json
+lid-gpu-saver/status.json.tmp
+lid-gpu-saver/mode.request
+lid-gpu-saver/mode.request.tmp
+versions/lid-gpu-saver/**/LidGpuSaver.exe
+media-controller/glass-media-bar.crash.txt

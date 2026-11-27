@@ -27,3 +27,30 @@ available in this power plan; Best power efficiency overlay is used instead.
 ## refresh-rate: no switch after lid-close + unplug (fixed 1.4.0)
 On resume the power change was seen while the display was not ready; the one ChangeDisplaySettings attempt failed and was never retried. 1.4.0 retries until the display reports the target mode. Log: refresh-rate\auto-refresh.log.
 
+
+## media-controller: ghost image with clear glass (fixed 0.24.0)
+Captured-backdrop glass + window alpha < 1 shows the desktop twice (live through the alpha, and the captured copy, shifted by the refraction warp and up to 1 s stale). Clear glass must use a per-pixel-alpha layered window instead; Tk -alpha/-transparentcolor must not be set in that mode or UpdateLayeredWindow fails.
+
+
+## media-controller: bar disappears after sleep/wake (crash, fixed 0.25.9)
+pythonw died with 0xc0000005 in `_ctypes.pyd` (offset 0x73e7, Application log event 1000; dumps in `%LOCALAPPDATA%\CrashDumps`). The instruction reads a COM vtable from a freed object. Cause: `ctypes.cast(iface, POINTER(IAudioEndpointVolume))` on a comtypes pointer gives a second pointer that never AddRefs but Releases on `__del__`, so each volume re-bind (default audio device changes on sleep/wake, DAC plug/unplug) over-released the endpoint. Use `iface.QueryInterface(...)`, never `ctypes.cast`, for comtypes interfaces. Since 0.25.9 native crashes also leave a Python stack in `media-controller\glass-media-bar.crash.txt`.
+
+## lid-gpu-saver: findings (0.1.0, 2026-11-20)
+- `claude.exe` runs nearly all the time on this laptop, so with the default `workMode.triggerProcesses` a lid close usually means display off only. Use `work-mode.off` (tray) to save anyway; Claude's process tree stays exempt.
+- `eco` level does not stop a GPU-bound render loop (WPF dummy 90% -> 64% GPU); only `suspend` brings it to 0.
+- Job Object CPU rate is a share of all 20 logical CPUs: 5% = one full core. `throttleCpuPercent` is therefore converted to "% of one core" (verified: 5% -> 156 ms CPU in 3 s on a busy loop).
+- Only the Balanced plan exists (Modern Standby, no stock Power saver); `setup-lidsaver-plan.ps1` duplicates Balanced. `powercfg /q` does not show the lid-close action here, check it in Control Panel > Power Options.
+- Laptop is Optimus (Iris Xe + RTX A2000 Laptop). `nvidia-smi -q -d SUPPORTED_CLOCKS` lists only 2100 MHz graphics; whether `-lgc` is accepted is unknown until `--test-gpu` is run elevated.
+
+## lid-gpu-saver: max saving barely saved power (0.1.2, cause not yet confirmed)
+Battery report 2026-11-21 18:56-19:23 (mostly lid closed, clocks locked): 17.3 W average, about the same as lid open with the screen on (16-21 W). With the lid open and clocks unlocked the NVIDIA GPU sits in D3. `nvidia-smi` itself wakes the GPU (it then reads about 12 W), so read the D-state from `DEVPKEY_Device_PowerData` instead. Suspected: `-lgc` keeps the GPU awake. 0.1.2 turns `lockClocks` off and suspends `CrossDeviceService.exe`; a real lid-closed battery run is still needed to confirm.
+
+## lid-gpu-saver: display off = Modern Standby (fixed 0.1.1)
+This laptop is Modern Standby (S0 low-power idle). `SC_MONITORPOWER 2` makes Windows enter standby right away (Kernel-Power 506 in the same second), which drops Wi-Fi and Remote Control sessions and pauses desktop apps (no scans ran while closed). With lid action = Do nothing the panel backlight is already off, so the display step is skipped on AoAc systems. nvidia-smi -lgc 300,600 / -rgc confirmed working (elevated).
+
+## lid-gpu-saver: CPU cap skipped processes already in a job (fixed 0.3.3)
+Chromium renderers (Cốc Cốc `browser.exe`, Edge, Chrome) run inside the browser's sandbox job. `AssignProcessToJobObject` into the shared cap job fails once that job has members outside their hierarchy, and the failure was not logged, so a renderer at 98% of one core ran uncapped with the lid closed (2026-11-26, battery 78% -> 64% in about 25 min). 0.3.3 gives each such process its own nested job. Side effect: a process that stayed in the old (now unlimited) shared job after an earlier cap is also capped through its own job next time.
+
+## lid-gpu-saver: restart with the lid closed does not save (fixed 0.3.2 for mode save)
+0.3.2: in mode `save` it now starts saving at once; in `auto`/`work` it still waits for a lid change.
+On start the first lid event is only taken as the baseline ("closed (not acting until it changes)"), and recovery resumes everything the old run froze. So restarting the task while the lid is closed leaves the laptop unsaved until the lid is opened and closed again. Seen 2026-11-26 12:48 (0.3.1 config change).

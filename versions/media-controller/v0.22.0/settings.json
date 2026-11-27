@@ -1,0 +1,14 @@
+{
+  "opacity_hover": 0.8,
+  "opacity_idle": 0.85,
+  "opacity_dim": 0.6,
+  "dim_after_seconds": 6,
+  "collapse_after_seconds": 10,
+  "blur_refresh_seconds": 3,
+  "blur_refresh_seconds_battery": 15,
+  "anim_fps": 20,
+  "anim_fps_battery": 4,
+  "tint_from_album_art": false,
+  "agent_done_hide_minutes": 30,
+  "agent_running_stale_minutes": 180
+}

@@ -1,8 +1,5 @@
 """Glass media bar - iOS-style translucent, rounded, always-on-top media controller for Windows.
 
-Derived from MiniMediaController-Windows (GPL-3.0, https://github.com/TheQber/MiniMediaController-Windows):
-same Windows media-session / volume APIs, new Pillow-rendered UI.
-
 Usage:  pythonw glass-media-bar.py
   - drag anywhere on the background to move
   - click the progress bar to seek, drag the bottom slider for system volume
@@ -63,9 +60,14 @@ DEFAULTS = {
     "anim_fps_battery": 4,
     "agent_done_hide_minutes": 30,     # hide finished Claude/Codex sessions after this
     "agent_running_stale_minutes": 180,  # hide "running" entries that never finished
-    "claude_usage": True,              # Claude usage card (session / weekly %) above the bar
+    "glass_blur": 0,                   # 0 = clear live see-through glass (no capture); 3-12 = frosted
+    "glass_opacity": 0.42,             # clear glass: how dark the tint behind the text is (0..1)
+    "hide_from_screenshots": True,     # bar never appears in screenshots / screen recordings
+    "claude_usage": True,             # Claude usage card (session / weekly %) above the bar
     "claude_usage_refresh_seconds": 120,
     "claude_usage_refresh_seconds_battery": 300,
+    "lid_switch": True,                # Lid GPU Saver work-mode switch (top row, left of the EQ editor)
+    "lid_saver_dir": r"..\lid-gpu-saver",   # relative to this folder
 }
 AGENT_DIR = os.path.join(HERE, "agent-status")
 
@@ -109,7 +111,24 @@ class _PowerStatus(ctypes.Structure):
                 ("BatteryLifeTime", ctypes.c_ulong), ("BatteryFullLifeTime", ctypes.c_ulong)]
 
 
+_saver_link = None
+
+
+def saver_link():
+    """The one LidSwitch object: this bar's connection to Lid GPU Saver (the main power flow)."""
+    global _saver_link
+    if _saver_link is None:
+        d = os.path.normpath(os.path.join(HERE, SETTINGS.get("lid_saver_dir", r"..\lid-gpu-saver")))
+        _saver_link = LidSwitch(d) if os.path.isdir(d) else False
+    return _saver_link or None
+
+
 def on_battery():
+    """Power source as published by Lid GPU Saver; asks Windows only while the saver is not running."""
+    link = saver_link()
+    st = link.status() if link else None
+    if st and st.get("power") in ("ac", "battery"):
+        return st["power"] == "battery"
     ps = _PowerStatus()
     try:
         if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(ps)):
@@ -159,17 +178,22 @@ class Volume:
         try:
             from comtypes import CLSCTX_ALL
             from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-            dev = AudioUtilities.GetDeviceEnumerator().GetDefaultAudioEndpoint(0, 1)  # eRender, eMultimedia
+            if getattr(self, "enum", None) is None:   # one enumerator, not a new one every second
+                self.enum = AudioUtilities.GetDeviceEnumerator()
+            dev = self.enum.GetDefaultAudioEndpoint(0, 1)  # eRender, eMultimedia
             dev_id = dev.GetId()
             if dev_id != self.dev_id or self.ep is None:
                 iface = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-                self.ep = ctypes.cast(iface, ctypes.POINTER(IAudioEndpointVolume))
+                # QueryInterface, NOT ctypes.cast: a cast comtypes pointer has no AddRef of its
+                # own but still Releases on __del__, so every re-bind (sleep/wake, DAC plug)
+                # over-released the endpoint -> dangling COM pointer -> access violation in _ctypes
+                self.ep = iface.QueryInterface(IAudioEndpointVolume)
                 if self.dev_id is not None:
                     log("audio output device changed: volume re-bound")
                 self.dev_id = dev_id
         except Exception:
             log("volume refresh error: " + traceback.format_exc())
-            self.ep, self.dev_id = None, None
+            self.ep, self.dev_id, self.enum = None, None, None
 
     def get(self):
         self.refresh()
@@ -571,7 +595,95 @@ def eq_pill_box(label):
 EQEDIT_C = (CLOSE_C[0] - CLOSE_R * 2 - 6, CLOSE_C[1])   # "open EQ editor" button, left of close
 
 
-def render(st, vol, pressed, eq=None):
+def lid_c(eq_shown):
+    """Centre of the lid work-mode switch: left of the EQ editor button (or of close)."""
+    return ((EQEDIT_C[0] if eq_shown else CLOSE_C[0]) - CLOSE_R * 2 - 6, CLOSE_C[1])
+
+
+# ---------------------------------------------------------------- Lid GPU Saver work-mode switch
+# Lid GPU Saver is the main flow: it alone writes the mode flags and publishes status.json. The bar
+# reads that file, and a click only drops the wanted mode into mode.request for the saver to apply.
+LID_MODES = ("auto", "work", "save")
+LID_LABELS = {"auto": "Tự động", "work": "Làm việc", "save": "Tiết kiệm tối đa"}
+
+
+class LidSwitch:
+    def __init__(self, folder):
+        self.dir = folder
+        flag, off = "work-mode.flag", "work-mode.off"
+        try:
+            with open(os.path.join(folder, "config.json"), encoding="utf-8-sig") as f:
+                wm = json.load(f).get("workMode", {})
+            flag, off = wm.get("flagFile", flag), wm.get("forceOffFile", off)
+        except Exception:
+            pass
+        self.flag = flag if os.path.isabs(flag) else os.path.join(folder, flag)
+        self.off = off if os.path.isabs(off) else os.path.join(folder, off)
+        self.status_path = os.path.join(folder, "status.json")
+        self.request_path = os.path.join(folder, "mode.request")
+        self._run = (0.0, False)
+        self._st = None
+        self._st_at = 0.0
+        self._want = None         # (mode, until): clicked, the saver has not confirmed it yet
+
+    def status(self):
+        """Latest status.json while the saver runs (read at most once a second), else None."""
+        if not self.running():
+            self._st = None
+            return None
+        now = time.time()
+        if now - self._st_at >= 1.0:
+            self._st_at = now
+            try:
+                with open(self.status_path, encoding="utf-8-sig") as f:
+                    self._st = json.load(f)
+            except (OSError, ValueError):
+                pass              # being replaced right now: keep the last good copy
+        return self._st
+
+    def mode(self):
+        st = self.status()
+        if st and st.get("mode") in LID_MODES:
+            if self._want:
+                if st["mode"] != self._want[0] and time.time() < self._want[1]:
+                    return self._want[0]
+                self._want = None
+            return st["mode"]
+        if os.path.exists(self.off):
+            return "save"      # saver not running: show what it will find
+        return "work" if os.path.exists(self.flag) else "auto"
+
+    def running(self):
+        """Is LidGpuSaver.exe running? Its single-instance mutex exists (access denied = exists,
+        it runs elevated). Checked at most every 5 s."""
+        t, v = self._run
+        if time.time() - t > 5:
+            k32 = ctypes.windll.kernel32
+            k32.OpenMutexW.restype = ctypes.c_void_p
+            h = k32.OpenMutexW(0x00100000, False, "Local\\LidGpuSaver_single_instance")  # SYNCHRONIZE
+            v = bool(h) or k32.GetLastError() == 5
+            if h:
+                k32.CloseHandle(ctypes.c_void_p(h))
+            self._run = (time.time(), v)
+        return self._run[1]
+
+    def cycle(self):
+        """auto -> work -> save -> auto."""
+        cur = self.mode()
+        if not self.running():
+            log("lid switch: Lid GPU Saver is not running, mode unchanged")
+            return cur
+        nxt = LID_MODES[(LID_MODES.index(cur) + 1) % 3]
+        tmp = self.request_path + ".tmp"
+        with open(tmp, "w", encoding="ascii") as f:
+            f.write(nxt)
+        os.replace(tmp, self.request_path)
+        self._want = (nxt, time.time() + 5.0)
+        log(f"lid work mode requested: {nxt}")
+        return nxt
+
+
+def render(st, vol, pressed, eq=None, lid=None):
     k = UI * SS
     w, h = int(W * k), int(H * k)
 
@@ -585,10 +697,33 @@ def render(st, vol, pressed, eq=None):
     f_art = font(FONT_REG, int(s(13)), st["artist"])
     maxw = s(W - PAD - 44)
     toast = None
+    if lid is not None:  # (mode, saver running, show-name-now)
+        mode, running, lid_toast = lid
+        lx, ly = lid_c(eq is not None)
+        d.ellipse([s(lx - CLOSE_R), s(ly - CLOSE_R), s(lx + CLOSE_R), s(ly + CLOSE_R)],
+                  fill=(255, 255, 255, 34) if pressed != "lid" else (255, 255, 255, 90))
+        # closed-laptop glyph, colour AND shape per mode (tool not running = same glyph, dimmer):
+        #   auto = grey outline, work = white outline + "awake" dot, save = green filled lid
+        rgb = {"auto": (232, 232, 240), "work": (255, 255, 255), "save": (120, 220, 150)}[mode]
+        col = rgb + ((165 if mode == "auto" else 255) if running else (85 if mode == "auto" else 140),)
+        lw4 = max(1, int(s(1.4)))
+        lid_box = [s(lx - 5), s(ly - 4), s(lx + 5), s(ly + 1.5)]
+        if mode == "save":
+            d.rounded_rectangle(lid_box, radius=s(1.2), fill=col)
+        else:
+            d.rounded_rectangle(lid_box, radius=s(1.2), outline=col, width=lw4)
+        d.line([s(lx - 7), s(ly + 4), s(lx + 7), s(ly + 4)], fill=col, width=lw4)
+        if mode == "work":
+            d.ellipse([s(lx - 1.4), s(ly - 2.7), s(lx + 1.4), s(ly + 0.1)], fill=col)
+        maxw = s(lx - CLOSE_R - PAD - 6)
+        if lid_toast:
+            toast = "Gập máy: " + LID_LABELS[mode] + ("" if running else " · chưa chạy")
     if eq is not None:  # (label, DAC connected, loading, is-flat, show-name-now)
         label, connected, busy, flat, toast_on = eq
-        toast = ("EQ: " + label) if toast_on else None
-        maxw = s(EQEDIT_C[0] - CLOSE_R - PAD - 6)
+        if toast_on:
+            toast = "EQ: " + label
+        if lid is None:
+            maxw = s(EQEDIT_C[0] - CLOSE_R - PAD - 6)
         # "EQ" text button left of "previous" (mirrors the loop button on the right)
         if pressed == "eq":
             txt = (180, 180, 188)
@@ -756,22 +891,73 @@ def glass(w, h, radius):
     return img, ImageDraw.Draw(img)
 
 
+def _diag(w, h, f):
+    """L gradient image: f(u, v) with u, v in 0..1 (computed on a small grid, then smoothed up)."""
+    g = Image.new("L", (48, 48))
+    gp = g.load()
+    for j in range(48):
+        for i in range(48):
+            gp[i, j] = max(0, min(255, int(f(i / 47, j / 47))))
+    return g.resize((w, h), Image.BICUBIC)
+
+
 def _glass(w, h, radius):
+    """Real-glass look: soft top sheen, specular rim that catches light at the top-left and
+    (weaker) bottom-right, a thin inner glow and a faint shadow inside the bottom edge."""
+    from PIL import ImageChops, ImageFilter
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    # top sheen: white fading out over the upper half
-    sheen = Image.new("L", (1, h))
-    sp = sheen.load()
-    for y in range(h):
-        sp[0, y] = int(max(0.0, 1 - y / (h * 0.55)) * 26)
-    sheen = sheen.resize((w, h))
-    mask = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=255)
-    from PIL import ImageChops
-    img.paste((255, 255, 255, 255), (0, 0), ImageChops.multiply(sheen, mask))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, outline=(255, 255, 255, 52),
-                        width=max(1, int(UI * SS)))
+    body = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(body).rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=255)
+    px = UI * SS   # one logical px in supersampled pixels
+    # sheen: white fading out over the upper half
+    sheen = _diag(w, h, lambda u, v: max(0.0, 1 - v / 0.55) ** 1.6 * 30)
+    img.paste((255, 255, 255, 255), (0, 0), ImageChops.multiply(sheen, body))
+    # faint shadow inside the bottom edge (gives the slab some thickness)
+    shade = _diag(w, h, lambda u, v: max(0.0, (v - 0.82) / 0.18) ** 2 * 40)
+    img.paste((0, 0, 10, 255), (0, 0), ImageChops.multiply(shade, body))
+    # thin inner glow just inside the rim
+    ring_in = Image.new("L", (w, h), 0)
+    ins = int(2.2 * px)
+    ImageDraw.Draw(ring_in).rounded_rectangle([ins, ins, w - 1 - ins, h - 1 - ins],
+                                              radius=max(1, radius - ins), outline=255,
+                                              width=max(1, int(1.6 * px)))
+    ring_in = ring_in.filter(ImageFilter.GaussianBlur(1.6 * px))
+    glow = ImageChops.multiply(ring_in, _diag(w, h, lambda u, v: 40 + 60 * max(0.0, 1 - (u + v))))
+    img.paste((255, 255, 255, 255), (0, 0), glow)
+    # specular rim: bright where light hits (top-left), a weaker kick at the bottom-right
+    rim = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(rim).rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, outline=255,
+                                          width=max(1, int(1.3 * px)))
+    light = _diag(w, h, lambda u, v: 46 + 190 * max(0.0, 1 - (u * 0.8 + v * 1.4)) ** 1.5
+                  + 110 * max(0.0, (u * 0.8 + v * 1.4) - 1.45) ** 1.5)
+    img.paste((255, 255, 255, 255), (0, 0), ImageChops.multiply(rim, light))
     return img
+
+
+def refract(base, cards, w, h):
+    """Lens bend at the rim of each glass card: the outer band of the card shows the backdrop
+    squeezed in from a wider band, the middle is slightly magnified - like a thick glass slab."""
+    out = base.copy()
+    e = int(14 * UI)                 # rim band width (px)
+    pull = int(9 * UI)               # how far the band reaches in (px)
+    for y, ch, r in cards:
+        y0, y1 = int(y * UI), int((y + ch) * UI)
+        x0, x1 = 0, w
+        if y1 - y0 < 2 * (e + pull) + 4 or x1 - x0 < 2 * (e + pull) + 4:
+            continue
+        # destination grid lines and where each one samples from
+        dx = [x0, x0 + e, x1 - e, x1]
+        sx = [x0, x0 + e + pull, x1 - e - pull, x1]
+        dy = [y0, y0 + e, y1 - e, y1]
+        sy = [y0, y0 + e + pull, y1 - e - pull, y1]
+        mesh = []
+        for j in range(3):
+            for i in range(3):
+                mesh.append(((dx[i], dy[j], dx[i + 1], dy[j + 1]),
+                             (sx[i], sy[j], sx[i], sy[j + 1], sx[i + 1], sy[j + 1], sx[i + 1], sy[j])))
+        warped = base.transform((w, h), Image.MESH, mesh, Image.BILINEAR)
+        out.paste(warped.crop((x0, y0, x1, y1)), (x0, y0))
+    return out
 
 
 def card_mask(w, h, cards):
@@ -791,13 +977,16 @@ def make_backdrop(shot, tint):
     """Blur + tint a screenshot of what is behind the window (acrylic look)."""
     from PIL import ImageFilter
     w, h = shot.size
-    small = shot.resize((max(1, w // 4), max(1, h // 4)), Image.BILINEAR)
-    small = small.filter(ImageFilter.GaussianBlur(radius=max(2, 6 * UI)))
-    blur = small.resize((w, h), Image.BILINEAR)
-    from PIL import ImageEnhance
-    blur = ImageEnhance.Color(blur).enhance(0.6)           # keep most of the background colour
-    tinted = Image.blend(blur, Image.new("RGB", (w, h), tint), 0.18)
-    glassy = Image.blend(tinted, Image.new("RGB", (w, h), (205, 205, 212)), 0.03)  # light haze
+    # glass_blur 0 = clear see-through glass (default); >0 = frosted
+    radius = float(SETTINGS["glass_blur"])
+    if radius > 0:
+        small = shot.resize((max(1, w // 2), max(1, h // 2)), Image.BILINEAR)
+        small = small.filter(ImageFilter.GaussianBlur(radius=radius * UI))
+        blur = small.resize((w, h), Image.BILINEAR)
+        tinted = Image.blend(blur, Image.new("RGB", (w, h), tint), 0.18)
+    else:
+        tinted = Image.blend(shot.convert("RGB"), Image.new("RGB", (w, h), tint), 0.08)
+    glassy = tinted
     # readability: if what's behind is bright, darken just enough for white text
     from PIL import ImageStat
     lum = ImageStat.Stat(glassy.convert("L")).mean[0]
@@ -1308,8 +1497,14 @@ class App:
         r.overrideredirect(True)
         r.attributes("-topmost", True)
         r.configure(bg=KEY_HEX)
-        r.attributes("-transparentcolor", KEY_HEX)
-        r.attributes("-alpha", SETTINGS["opacity_idle"])
+        # clear glass = per-pixel alpha layered window (the live desktop shows through, nothing
+        # is captured). Tk's -alpha/-transparentcolor must then never be used (they break it).
+        self.clear = float(SETTINGS["glass_blur"]) <= 0
+        self.alpha = float(SETTINGS["opacity_idle"])
+        self.last_frame = None
+        if not self.clear:
+            r.attributes("-transparentcolor", KEY_HEX)
+            r.attributes("-alpha", SETTINGS["opacity_idle"])
         self.pw, self.ph = int(W * UI), int(H * UI)
 
         # place bottom-right of the work area
@@ -1329,6 +1524,10 @@ class App:
         self.label.bind("<Button-3>", self.on_right)
         self.eqp = None           # glass EQ panel (open = shown above the bar)
         self.ag_off = 0.0
+        self.morphing = False     # a fade-out / switch / fade-in layout transition is running
+        self.lid = None
+        if SETTINGS.get("lid_switch", True):
+            self.lid = saver_link()
         self.usage = None
         self.usage_cache = (None, None)
         if SETTINGS.get("claude_usage", True):
@@ -1342,14 +1541,22 @@ class App:
         try:  # no focus stealing, hide from Alt+Tab
             hwnd = ctypes.windll.user32.GetParent(r.winfo_id()) or r.winfo_id()
             ex = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
-            ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex | 0x08000000 | 0x80)
+            ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex | 0x08000000 | 0x80
+                                                | (0x80000 if self.clear else 0))   # WS_EX_LAYERED
+            self.lhwnd = hwnd
         except Exception:
-            pass
+            log("window style error: " + traceback.format_exc())
         try:  # exclude the bar from screen capture so we can screenshot what is behind it
             hwnd = ctypes.windll.user32.GetParent(r.winfo_id()) or r.winfo_id()
-            if not ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x11):  # WDA_EXCLUDEFROMCAPTURE
+            u32 = ctypes.windll.user32
+            u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            if self.clear:
+                self.capture_ok = False   # clear glass needs no backdrop capture
+            if self.clear and not SETTINGS.get("hide_from_screenshots", True):
+                pass                      # user wants the bar visible in screenshots
+            elif not u32.SetWindowDisplayAffinity(hwnd, 0x11):  # WDA_EXCLUDEFROMCAPTURE
                 self.capture_ok = False
-                log("SetWindowDisplayAffinity failed: plain tinted glass")
+                log(f"SetWindowDisplayAffinity failed ({ctypes.GetLastError()}): bar shows in screenshots")
         except Exception:
             self.capture_ok = False
 
@@ -1370,6 +1577,12 @@ class App:
         return (label, self.eq.connected, self.eq.busy, label.lower() in ("phẳng", "phang", "flat"),
                 time.time() < getattr(self, "eq_toast_until", 0))
 
+    def lid_view(self):
+        """(mode, saver running, toast) for the lid switch, or None to hide it."""
+        if self.lid is None:
+            return None
+        return (self.lid.mode(), self.lid.running(), time.time() < getattr(self, "lid_toast_until", 0))
+
     def body(self):
         st = self.media.state
         pos = st["pos"] + (time.time() - st["stamp"] if st["playing"] else 0)
@@ -1378,9 +1591,10 @@ class App:
         else:
             key = (False, st["active"], st["title"], st["artist"], st["playing"], int(pos),
                    st["dur"], round(self.vol_val, 3), self.pressed,
-                   st.get("repeat"), st.get("repeat_ok"), self.eq_view())
+                   st.get("repeat"), st.get("repeat_ok"), self.eq_view(), self.lid_view())
         if self.body_cache[0] != key:
-            img = render_compact(st) if self.compact else render(st, self.vol_val, self.pressed, self.eq_view())
+            img = render_compact(st) if self.compact else render(st, self.vol_val, self.pressed,
+                                                                 self.eq_view(), self.lid_view())
             self.body_cache = (key, img)
         return self.body_cache[1]
 
@@ -1396,11 +1610,43 @@ class App:
             self.backdrop = make_backdrop(shot, self.media.state.get("tint") or DEFAULT_TINT)
             self.backdrop_at = time.time()
             self.backdrop_key = (box, self.media.state.get("tint"))
-        except Exception:
-            log("backdrop error: " + traceback.format_exc())
-            self.capture_ok = False
+        except Exception as e:
+            # e.g. "screen grab failed" right after resume: keep the old backdrop, retry later
+            self.backdrop_at = time.time()
+            log(f"backdrop error: {e}")
+
+    def layout_height(self):
+        """Pixel height draw() would give the window for the current state."""
+        gap = int(GAP * UI)
+        h = 0
+        if self.agents:
+            h += int(agents_height(len(self.agents)) * UI) + gap
+        if self.usage is not None:
+            h += int(USAGE_H * UI) + gap
+        if self.eqp is not None and not self.compact:
+            h += int(EQP_H * UI) + gap
+        return h + int((COMPACT_H if self.compact else H) * UI)
+
+    def set_clip(self, top, bottom):
+        """Clip the window to rows [top, bottom) with rounded ends; None = no clip."""
+        u32, gdi = ctypes.windll.user32, ctypes.windll.gdi32
+        gdi.CreateRoundRectRgn.restype = ctypes.c_void_p
+        u32.SetWindowRgn.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.BOOL]
+        hwnd = getattr(self, "lhwnd", None) or getattr(self, "hwnd", None)
+        if not hwnd:
+            return
+        if top is None:
+            u32.SetWindowRgn(hwnd, None, True)
+            return
+        r = int(COMPACT_H * UI)
+        rgn = gdi.CreateRoundRectRgn(0, int(top), self.pw + 1, int(bottom) + 1, r, r)
+        if rgn and not u32.SetWindowRgn(hwnd, rgn, True):   # on success Windows owns it
+            gdi.DeleteObject.argtypes = [ctypes.c_void_p]
+            gdi.DeleteObject(rgn)
 
     def draw(self):
+        if getattr(self, "draw_hold", False):   # roll-up animation in progress
+            return
         body = self.body()
         body_r = COMPACT_H / 2 if self.compact else RADIUS
         body_h = COMPACT_H if self.compact else H
@@ -1464,6 +1710,20 @@ class App:
             self.pw, self.ph = w, h
             self.anchor = (nx + w, ny + h)
             self.root.geometry(f"{w}x{h}+{nx}+{ny}")
+        if self.clear:
+            # live see-through glass: tint at glass_opacity inside the cards, transparent outside
+            tint = self.media.state.get("tint") or DEFAULT_TINT
+            mask_key = (w, h, tuple(cards))
+            if self.mask_cache[0] != mask_key:
+                self.mask_cache = (mask_key, card_mask(w, h, cards))
+            frame = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            fill = Image.new("RGBA", (w, h), tuple(tint) + (int(255 * float(SETTINGS["glass_opacity"])),))
+            frame.paste(fill, (0, 0), self.mask_cache[1])
+            for layer, y in layers:
+                frame.alpha_composite(layer, (0, y))
+            self.last_frame = frame
+            self.push_layered()
+            return
         ax, ay = self.anchor
         key = ((ax - w, ay - h, ax, ay), self.media.state.get("tint"))
         refresh = float(SETTINGS["blur_refresh_seconds_battery" if self.on_battery
@@ -1473,7 +1733,10 @@ class App:
                 or (refresh > 0 and time.time() - self.backdrop_at > refresh)) and self.drag != "move":
             self.grab_backdrop()
         if frosted and self.backdrop is not None and self.backdrop.size == (w, h):
-            base = self.backdrop
+            rkey = (id(self.backdrop), tuple(cards))
+            if getattr(self, "refr_cache", (None,))[0] != rkey:
+                self.refr_cache = (rkey, refract(self.backdrop, cards, w, h))
+            base = self.refr_cache[1]
         else:
             base = Image.new("RGB", (w, h), self.media.state.get("tint") or DEFAULT_TINT)
         mask_key = (w, h, tuple(cards))
@@ -1556,6 +1819,27 @@ class App:
             log("bar lost " + ",".join(lost) + " -> restoring")
             if "hidden" in lost or "minimized" in lost:
                 u32.ShowWindow(h, 4)  # SW_SHOWNOACTIVATE
+        # Windows sometimes keeps the TOPMOST flag but stacks the bar under normal windows
+        # (seen with Zalo): then clicks fall through. Probe the middle of the bar body;
+        # if another window owns that point, drop and re-add topmost to really re-stack.
+        covered = False
+        try:
+            u32.WindowFromPoint.restype = wintypes.HWND
+            u32.GetAncestor.restype = wintypes.HWND
+            r = wintypes.RECT()
+            u32.GetWindowRect(h, ctypes.byref(r))
+            pt = wintypes.POINT((r.left + r.right) // 2, r.bottom - int(COMPACT_H * UI / 2))
+            hit = u32.WindowFromPoint(pt)
+            covered = bool(hit) and u32.GetAncestor(hit, 2) != h
+        except Exception:
+            pass
+        if covered:
+            cls = ctypes.create_unicode_buffer(64)
+            u32.GetClassNameW(u32.GetAncestor(hit, 2), cls, 64)
+            if cls.value != getattr(self, "cover_cls", None) or time.time() - getattr(self, "cover_log", 0) > 60:
+                log(f"bar covered by {cls.value} -> re-stacking")   # at most once a minute per window
+                self.cover_cls, self.cover_log = cls.value, time.time()
+            u32.SetWindowPos(h, -2, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010)   # HWND_NOTOPMOST
         if not u32.SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010):
             log(f"SetWindowPos topmost failed: {ctypes.GetLastError()}")
 
@@ -1580,14 +1864,51 @@ class App:
             log("keep_visible error: " + traceback.format_exc())
 
     def tick(self):
+        """Guarded main loop: an exception must never stop the loop (= frozen bar)."""
+        now = time.time()
+        last = getattr(self, "tick_at", now)
+        if now - last > 2.0:   # main thread was blocked: log it so freezes can be traced
+            log(f"stall: main loop blocked {now - last:.1f}s")
+        self.tick_at = now
+        # watchdog: a roll animation never takes more than ~0.3 s
+        if self.morphing:
+            if not getattr(self, "morph_at", 0):
+                self.morph_at = now
+            elif now - self.morph_at > 2.0:
+                log("watchdog: animation stuck -> reset")
+                self.morphing = self.draw_hold = False
+                self.morph_at = 0
+                try:
+                    self.set_clip(None, None)
+                except Exception:
+                    pass
+        else:
+            self.morph_at = 0
+        try:
+            self._tick()
+        except Exception:
+            log("tick error: " + traceback.format_exc())
+            self.root.after(500, self.tick)
+
+    def _tick(self):
         now = time.time()
         if now - self.agents_read >= 1.0:
             self.agents = read_agents()
             self.agents_read = now
+            # poll the power source too: the power-change message can be missed across sleep
+            ob = on_battery()
+            if ob != self.on_battery:
+                self.on_battery = ob
+                log(f"power (poll): {'battery' if ob else 'AC'}")
+                if self.usage is not None:
+                    self.usage.battery = ob
             if self.drag != "vol":
                 self.vol_val = self.vol.get()
-        if self.fg_changed and getattr(self, "hwnd", None):
+        # also every 2 s: other always-on-top windows (and new tabs/popups that don't change
+        # the foreground) can stack above the bar without firing a foreground event
+        if getattr(self, "hwnd", None) and (self.fg_changed or now - getattr(self, "top_at", 0) > 2):
             self.fg_changed = False
+            self.top_at = now
             try:
                 self.ensure_on_top()
             except Exception:
@@ -1611,6 +1932,13 @@ class App:
         self.root.after(delay, self.tick)
 
     def fade(self):
+        try:
+            self._fade()
+        except Exception:
+            log("fade error: " + traceback.format_exc())
+            self.root.after(250, self.fade)
+
+    def _fade(self):
         px, py = self.root.winfo_pointerx(), self.root.winfo_pointery()
         rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
         over = rx <= px < rx + self.pw and ry <= py < ry + self.ph
@@ -1619,21 +1947,28 @@ class App:
             self.last_active = now
         collapse = float(SETTINGS["collapse_after_seconds"])
         hide_eq = float(SETTINGS.get("eq_panel_hide_after_seconds", 15))
-        if (self.eqp is not None and hide_eq > 0 and now - self.last_active > hide_eq
+        if (self.eqp is not None and not self.morphing and hide_eq > 0 and now - self.last_active > hide_eq
                 and not self.eqp.dirty and not getattr(self, "asking", False)):
-            self.eqp.cancel()   # untouched and nothing unsaved: tuck the EQ panel away
-            self.eqp = None
-            self.draw()
+            def close_eq():
+                if self.eqp is not None:   # untouched and nothing unsaved: tuck the EQ panel away
+                    self.eqp.cancel()
+                    self.eqp = None
+            self.morph(close_eq)
         # collapsed: only hovering the song pill itself (not the usage card) expands it
         over_body = over and py - ry >= self.top_off * UI
-        if self.compact and (over_body or self.drag):
-            self.compact = False
-            self.draw()
+        if self.morphing:
+            pass
+        elif self.compact and (over_body or self.drag):
+            self.morph(lambda: setattr(self, "compact", False), fast=True)
         elif (not self.compact and collapse > 0 and now - self.last_active > collapse
               and self.eqp is None):   # never collapse while the EQ panel is open
-            self.compact = True
-            self.snap_pending = True
-            self.draw()
+            def shrink():
+                self.compact = True
+                self.snap_pending = True
+            self.morph(shrink)
+        if self.morphing:
+            self.root.after(40, self.fade)
+            return
         dim_after = float(SETTINGS["dim_after_seconds"])
         if over or self.drag:
             target = SETTINGS["opacity_hover"]
@@ -1641,9 +1976,9 @@ class App:
             target = SETTINGS["opacity_dim"]
         else:
             target = SETTINGS["opacity_idle"]
-        cur = float(self.root.attributes("-alpha"))
+        cur = self.get_alpha()
         if abs(target - cur) > 0.01:
-            self.root.attributes("-alpha", cur + (target - cur) * 0.35)
+            self.set_alpha(cur + (target - cur) * 0.35)
             self.root.after(40, self.fade)   # animating the fade: smooth
         else:
             self.root.after(250, self.fade)  # idle: just watch for the pointer
@@ -1654,6 +1989,10 @@ class App:
         if (x - cx) ** 2 + (y - cy) ** 2 <= (CLOSE_R + 4) ** 2:
             return "close"
         ev = self.eq_view()
+        if self.lid is not None:
+            lx, ly = lid_c(ev is not None)
+            if (x - lx) ** 2 + (y - ly) ** 2 <= (CLOSE_R + 3) ** 2:
+                return "lid"
         if ev is not None:
             ex, ey = EQEDIT_C
             if (x - ex) ** 2 + (y - ey) ** 2 <= (CLOSE_R + 3) ** 2:
@@ -1722,7 +2061,7 @@ class App:
             h = None
         else:
             h = self.hit(x, y)
-        self.pressed = h if h in ("close", "prev", "play", "next", "loop", "eq", "eqedit") else None
+        self.pressed = h if h in ("close", "prev", "play", "next", "loop", "eq", "eqedit", "lid") else None
         if h == "vol":
             self.drag = "vol"
             self.set_vol_from(x)
@@ -1766,8 +2105,11 @@ class App:
             elif act == "new":
                 self.eq_save_new()
             elif act == "close":
-                p.cancel()
-                self.eqp = None
+                def close_eq():
+                    p.cancel()
+                    self.eqp = None
+                self.morph(close_eq)
+                return
             self.draw()
             return
         h = self.hit(e.x / UI, e.y / UI - self.top_off)
@@ -1778,8 +2120,16 @@ class App:
             if self.pressed == "eq":
                 self.eq.next()
                 self.eq_toast_until = time.time() + 2.0
+                self.lid_toast_until = 0
             elif self.pressed == "eqedit":
                 self.open_editor()
+            elif self.pressed == "lid":
+                try:
+                    self.lid.cycle()
+                except OSError as ex:
+                    log(f"lid switch error: {ex}")
+                self.lid_toast_until = time.time() + 2.0
+                self.eq_toast_until = 0
             else:
                 self.media.cmd(self.pressed)
         self.pressed = None
@@ -1792,17 +2142,195 @@ class App:
             return
         self.open_editor()
 
+    def get_alpha(self):
+        return self.alpha if self.clear else float(self.root.attributes("-alpha"))
+
+    def set_alpha(self, a):
+        if self.clear:
+            self.alpha = a
+            self.push_layered()
+        else:
+            self.root.attributes("-alpha", a)
+
+    def push_layered(self):
+        """Hand the RGBA frame to Windows as the window's per-pixel-alpha image."""
+        f = self.last_frame
+        hwnd = getattr(self, "lhwnd", None)
+        if f is None or not hwnd:
+            return
+        from PIL import ImageChops
+        w, h = f.size
+        r_, g_, b_, a_ = f.split()
+        r_, g_, b_ = (ImageChops.multiply(c, a_) for c in (r_, g_, b_))   # premultiplied alpha
+        data = Image.merge("RGBA", (b_, g_, r_, a_)).tobytes()            # BGRA byte order
+        u32, gdi = ctypes.windll.user32, ctypes.windll.gdi32
+
+        class BMIH(ctypes.Structure):
+            _fields_ = [("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long),
+                        ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+                        ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+                        ("biXPelsPerMeter", ctypes.c_long), ("biYPelsPerMeter", ctypes.c_long),
+                        ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+        class BLEND(ctypes.Structure):
+            _fields_ = [("op", ctypes.c_ubyte), ("flags", ctypes.c_ubyte),
+                        ("alpha", ctypes.c_ubyte), ("fmt", ctypes.c_ubyte)]
+
+        # 64-bit handles: every handle-taking call needs argtypes, or a big handle
+        # value raises OverflowError (and used to leak the screen DC every frame)
+        gdi.CreateCompatibleDC.restype = ctypes.c_void_p
+        gdi.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+        gdi.CreateDIBSection.restype = ctypes.c_void_p
+        gdi.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
+                                         ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD]
+        gdi.SelectObject.restype = ctypes.c_void_p
+        gdi.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        gdi.DeleteObject.argtypes = [ctypes.c_void_p]
+        gdi.DeleteDC.argtypes = [ctypes.c_void_p]
+        u32.GetDC.restype = ctypes.c_void_p
+        u32.ReleaseDC.argtypes = [wintypes.HWND, ctypes.c_void_p]
+        u32.UpdateLayeredWindow.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                            ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
+                                            ctypes.c_void_p, wintypes.DWORD]
+        bmi = BMIH(ctypes.sizeof(BMIH), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+        bits = ctypes.c_void_p()
+        screen = mem = bmp = None
+        try:
+            screen = u32.GetDC(None)
+            mem = gdi.CreateCompatibleDC(screen)
+            bmp = gdi.CreateDIBSection(screen, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+            if not (mem and bmp and bits):
+                raise OSError("GDI allocation failed")
+            ctypes.memmove(bits, data, len(data))
+            old = gdi.SelectObject(mem, bmp)
+            size = wintypes.SIZE(w, h)
+            src = wintypes.POINT(0, 0)
+            blend = BLEND(0, 0, max(0, min(255, int(self.alpha * 255))), 1)   # AC_SRC_OVER, AC_SRC_ALPHA
+            # always give the position too: otherwise a size change keeps the old top-left
+            # and the window grows off the bottom/right of the screen
+            if (w, h) == (self.pw, self.ph):
+                dst = wintypes.POINT(self.anchor[0] - w, self.anchor[1] - h)
+                pdst = ctypes.byref(dst)
+            else:
+                pdst = None
+            ok = u32.UpdateLayeredWindow(hwnd, screen, pdst, ctypes.byref(size), mem, ctypes.byref(src),
+                                         0, ctypes.byref(blend), 2)          # ULW_ALPHA
+            if not ok and not getattr(self, "ulw_warned", False):
+                self.ulw_warned = True
+                log(f"UpdateLayeredWindow failed: {ctypes.GetLastError()}")
+            gdi.SelectObject(mem, old)
+        finally:
+            if bmp:
+                gdi.DeleteObject(bmp)
+            if mem:
+                gdi.DeleteDC(mem)
+            if screen:
+                u32.ReleaseDC(None, screen)
+
+    def morph(self, change, fast=False):
+        """Smooth layout switch: quick fade out, apply `change` + redraw while invisible,
+        then ease back in (the window resize/jump is hidden instead of popping)."""
+        if self.morphing:
+            change()
+            self.draw()
+            return
+        # roll like a blind: the window grows/shrinks gradually from its anchored edge
+        self.morphing = True
+        dur = 0.13 if fast else 0.18                  # seconds; progress follows the clock,
+        ease = lambda t: t * t * (3 - 2 * t)          # so a slow frame never stretches it
+        t0 = [0.0]
+
+        def prog():
+            return min(1.0, (time.time() - t0[0]) / dur)
+        old_h = self.ph
+        old_top = self.anchor[1] - self.ph             # screen y of the old window top
+        rect = self.work_area()
+        top_fixed = old_top - rect.top < rect.bottom - self.anchor[1]   # same rule as draw()
+
+        def finish(redraw=True):
+            self.draw_hold = False
+            try:
+                if redraw:        # draw the final layout first, then drop the clip (no flash)
+                    self.draw()
+                self.set_clip(None, None)
+                self.ensure_on_top()     # resize/region change: put it back on top right away
+            except Exception:
+                log("morph error: " + traceback.format_exc())
+            self.morphing = False
+
+        try:
+            change()
+            new_h = self.layout_height()
+        except Exception:
+            log("morph error: " + traceback.format_exc())
+            finish()
+            return
+
+        if new_h < old_h:      # roll up the old content, then switch
+            self.draw_hold = True
+
+            def up():
+                p = prog()
+                try:
+                    h = old_h - (old_h - new_h) * ease(p)
+                    if top_fixed:
+                        self.set_clip(0, h)
+                    else:
+                        self.set_clip(old_h - h, old_h)
+                except Exception:
+                    log("morph error: " + traceback.format_exc())
+                    p = 1.0
+                if p < 1.0:
+                    self.root.after(10, up)
+                else:
+                    finish()
+            t0[0] = time.time()
+            up()
+            return
+
+        # roll down: show the new layout clipped to the old size, then open it up
+        try:
+            # clip first (predicted offset), so the full new frame is never shown unclipped
+            off = 0 if top_fixed else max(0, new_h - old_h)
+            self.set_clip(off, off + old_h)
+            self.draw()
+            off = old_top - (self.anchor[1] - self.ph)    # actual old top inside the new window
+            off = min(max(off, 0), max(0, self.ph - old_h))
+            self.set_clip(off, off + old_h)
+        except Exception:
+            log("morph error: " + traceback.format_exc())
+            finish()
+            return
+        total = self.ph
+        self.draw_hold = True     # no heavy redraws (EQ panel) between animation frames
+
+        def down():
+            p = prog()
+            try:
+                k = ease(p)
+                self.set_clip(off * (1 - k), off + old_h + (total - off - old_h) * k)
+            except Exception:
+                log("morph error: " + traceback.format_exc())
+                p = 1.0
+            if p < 1.0:
+                self.root.after(10, down)
+            else:
+                finish(redraw=False)   # already showing the final layout
+        t0[0] = time.time()       # start the clock after the (slow) first render
+        down()
+
     def open_editor(self):
         """Toggle the glass EQ panel above the bar."""
-        if self.eqp is not None:
-            self.eqp.cancel()
-            self.eqp = None
-        else:
-            try:
-                self.eqp = EQPanel(self.eq)
-            except Exception:
-                log("EQ panel error: " + traceback.format_exc())
-        self.draw()
+        def toggle():
+            if self.eqp is not None:
+                self.eqp.cancel()
+                self.eqp = None
+            else:
+                try:
+                    self.eqp = EQPanel(self.eq)
+                except Exception:
+                    log("EQ panel error: " + traceback.format_exc())
+        self.morph(toggle)
 
     def eq_save_new(self):
         from tkinter import simpledialog
@@ -1834,4 +2362,14 @@ class App:
 
 
 if __name__ == "__main__":
+    # native crashes (access violation in a ctypes/COM call) kill pythonw silently: dump the
+    # Python stack of every thread to this file so the next one can be traced
+    try:
+        import faulthandler
+        _crash_file = open(os.path.join(HERE, "glass-media-bar.crash.txt"), "a", encoding="utf-8")
+        _crash_file.write(f"\n--- start {datetime.now():%Y-%m-%d %H:%M:%S} pid {os.getpid()}\n")
+        _crash_file.flush()
+        faulthandler.enable(_crash_file, all_threads=True)
+    except Exception:
+        pass
     App().run()

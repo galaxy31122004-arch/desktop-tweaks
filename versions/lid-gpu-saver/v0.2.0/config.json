@@ -1,0 +1,86 @@
+{
+  "profiles": {
+    "enabled": true,
+    "ac":      { "width": 2560, "height": 1600, "hz": 165, "overlay": "OVERLAY_SCHEME_MAX", "lidMode": "auto" },
+    "battery": { "width": 1920, "height": 1200, "hz": 60,  "overlay": "OVERLAY_SCHEME_MIN", "lidMode": "save" }
+  },
+  "statusFiles": { "statusFile": "status.json", "requestFile": "mode.request" },
+  "turnOffDisplay": true,
+  "displayOffOnModernStandby": false,
+  "showTrayIcon": true,
+  "gpu": {
+    "lockClocks": false,
+    "minMHz": 300,
+    "maxMHz": 600,
+    "nvidiaSmiPath": "nvidia-smi.exe",
+    "fallbackLockCommand": "",
+    "fallbackRestoreCommand": ""
+  },
+  "powerPlan": {
+    "enabled": false,
+    "batteryOnly": true,
+    "powerSourceDebounceMs": 2000,
+    "onLidClosed": "<GUID of the LidSaver plan from setup-lidsaver-plan.ps1 - NOT the stock Power saver>"
+  },
+  "workMode": {
+    "flagFile": "work-mode.flag",
+    "forceOffFile": "work-mode.off",
+    "autoDetect": true,
+    "triggerProcesses": [
+      { "name": "claude.exe" },
+      { "name": "node.exe", "cmdlineContains": "claude" },
+      { "name": "pio.exe" },
+      { "name": "esptool.exe" },
+      { "name": "python.exe", "cmdlineContains": "platformio" },
+      { "name": "python.exe", "cmdlineContains": "esptool" },
+      { "name": "cmake.exe" },
+      { "name": "msbuild.exe" }
+    ],
+    "detectSerialPorts": true,
+    "cpuBusyPercent": 40,
+    "cpuBusySeconds": 30,
+    "useCpuBusy": false
+  },
+  "protectedRoots": [
+    { "name": "claude.exe" },
+    { "name": "node.exe", "cmdlineContains": "claude" },
+    { "name": "WindowsTerminal.exe" },
+    { "name": "Code.exe" },
+    { "name": "sshd.exe" }
+  ],
+  "suspendProcesses": {
+    "enabled": true,
+    "names": ["UnityHub.exe", "CrossDeviceService.exe"]
+  },
+  "gpuDetector": {
+    "enabled": true,
+    "settleDelayMs": 8000,
+    "samplesPerScan": 3,
+    "sampleIntervalMs": 1000,
+    "rescanIntervalMs": 30000,
+    "minConsecutiveScans": 2,
+    "thresholdPercent": 5,
+    "engines": ["3D", "Compute", "VideoDecode", "VideoEncode"],
+    "usePresentMon": false
+  },
+  "freeze": {
+    "defaultLevel": "suspend",
+    "chromiumLevel": "eco",
+    "throttleCpuPercent": 5,
+    "freezeProcessTree": true,
+    "whitelist": [
+      "Blender.exe", "obs64.exe", "python.exe",
+      "claude.exe", "git.exe", "bash.exe", "pwsh.exe", "powershell.exe",
+      "WindowsTerminal.exe", "OpenConsole.exe", "conhost.exe", "Code.exe", "ssh.exe", "sshd.exe"
+    ],
+    "perProcessLevel": {
+      "chrome.exe": "eco",
+      "msedge.exe": "eco",
+      "Discord.exe": "eco"
+    },
+    "statePath": "state/frozen.json"
+  },
+  "onlyWhenNoExternalMonitor": false,
+  "debounceMs": 1500,
+  "logPath": "logs/lid-gpu-saver.log"
+}
