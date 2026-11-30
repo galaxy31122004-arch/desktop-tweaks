@@ -2,7 +2,7 @@
   "profiles": {
     "enabled": true,
     "ac":      { "width": 2560, "height": 1600, "hz": 165, "overlay": "OVERLAY_SCHEME_MAX", "lidMode": "auto", "dGpu": "on" },
-    "battery": { "width": 1920, "height": 1200, "hz": 60,  "overlay": "OVERLAY_SCHEME_MIN", "lidMode": "save", "dGpu": "off" }
+    "battery": { "width": 1920, "height": 1200, "hz": 60,  "overlay": "OVERLAY_SCHEME_MIN", "lidMode": "save", "dGpu": "on" }
   },
   "cpuLimit": {
     "enabled": true,

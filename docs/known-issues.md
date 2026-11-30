@@ -54,3 +54,6 @@ Chromium renderers (Cốc Cốc `browser.exe`, Edge, Chrome) run inside the brow
 ## lid-gpu-saver: restart with the lid closed does not save (fixed 0.3.2 for mode save)
 0.3.2: in mode `save` it now starts saving at once; in `auto`/`work` it still waits for a lid change.
 On start the first lid event is only taken as the baseline ("closed (not acting until it changes)"), and recovery resumes everything the old run froze. So restarting the task while the lid is closed leaves the laptop unsaved until the lid is opened and closed again. Seen 2026-11-26 12:48 (0.3.1 config change).
+
+## Laptop hot and draining with the lid closed on battery (since lid-gpu-saver 0.3.0)
+Battery report: 2026-11-29 11:39-12:22 lid closed, saving, 23 W with about 0% GPU; then Modern Standby at about 18 W until Windows hibernated (standby budget exceeded); 21 W standby on 2026-11-26. Before 0.3.0: 0.5-0.9 W standby. Suspected cause: `pnputil /disable-device` on the NVIDIA GPU leaves it powered, as no driver puts it in D3. 0.3.4 keeps it enabled on battery. Not yet confirmed by an A/B run. Separate: on AC, lid mode `auto` plus any claude.exe = work mode, so nothing is saved.

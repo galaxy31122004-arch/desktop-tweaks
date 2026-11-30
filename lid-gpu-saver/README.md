@@ -23,7 +23,7 @@ This program is the only place that decides the power state. At start and on eve
 | Plugged in | 2560x1600 @ 165 Hz | Best performance | auto |
 | Battery | 1920x1200 @ 60 Hz | Best power efficiency | save |
 
-Since 0.3.0 the battery profile also disables the NVIDIA GPU (`dGpu: off`, pnputil) and AC enables it again; exit always re-enables it. The Intel GPU is never touched: it drives the internal panel.
+Since 0.3.0 the battery profile also disables the NVIDIA GPU (`dGpu: off`, pnputil) and AC enables it again; exit always re-enables it. Since 0.3.4 the battery profile is `dGpu: on` too: battery drain was much higher in every run with the GPU disabled (see docs/known-issues.md); with its driver loaded the GPU reaches D3 by itself. The Intel GPU is never touched: it drives the internal panel.
 
 ## CPU cap while saving (since 0.3.0)
 Lid closed + saving + mode `save`: each scan measures CPU per process. One over `thresholdPercentOfCore` goes into one shared job object capped at `capPercentOfMachine` of ALL CPUs (1 % here = 1/5 of a core on 20 CPUs; 5 % would be a whole core and did not slow a 100 % process). Exempt: `exemptRoots` (Claude) with their descendants and the chain that started them, `exemptNames`, serial holders, the system blacklist. Lifted on lid open, work mode, exit, and on the next start after a crash. A process that is already in a job (Chromium renderers, sandboxed apps) cannot join the shared job, so since 0.3.3 it gets its own job `Local\LidGpuSaver_cpucap-<pid>` with the same cap (log shows "(own job)").

@@ -154,3 +154,36 @@
 - D:\Personal-Skills: thư mục claude-config\ mới (settings.template.json bỏ autoMode.environment, statusline.ps1, mcp-servers.json, install.ps1 chỉ thêm thứ còn thiếu); setup.ps1 gọi install.ps1 cho Claude; README. Test: setup.ps1 -WhatIf trên máy này báo tất cả ok; install.ps1 trên thư mục giả rỗng tạo settings + statusline; trên settings có sẵn chỉ thêm key thiếu, giữ model, sửa remoteControlAtStartup=true, có backup; MCP: xoá ppt rồi install.ps1 thêm lại, JSON giống hệt. add-json không dùng được (PowerShell 5.1 làm hỏng ngoặc kép) nên dùng claude mcp add. Commit ab7888b, đã push.
 - desktop-tweaks: repo public nên work-log bỏ tên mạng Wi-Fi và nơi ngồi (user chọn); .gitignore thêm glass-media-bar.crash.txt; commit và push mọi thay đổi từ commit đầu.
 - Chưa kiểm chứng: chạy setup.ps1 trên máy mới thật.
+
+## 2026-11-29 09:05 - Phone Wi-Fi button on the media bar (media-controller 0.29.0)
+- Request: put the phone Wi-Fi script on the glass bar.
+- Actions: backed up v0.28.0; added the button, PhoneWifi class and settings; D:\Tools\phone-wifi 0.1.0 -> 0.2.0 (--wait, result codes, backup in its versions folder); restarted the bar.
+- Result: simulated click in the real App returned 0 (already on the phone's network), with the adb daemon cold. WlanSetProfile tested with a dummy profile, then deleted.
+- Not verified: waiting for a QR on a new network, connecting to a new network, fallback. Not committed.
+
+## 2026-11-29 09:35 - Media bar 0.29.1: Wi-Fi glyph
+- Request: Wi-Fi icon looked lopsided.
+- Actions: backed up v0.29.0, redrew the glyph, shortened one message, restarted the bar.
+- Result: rendered images checked; see CHANGELOG. Not committed.
+
+## 2026-11-29 09:37 - Review of phone-wifi: 0.3.0, media bar 0.29.2
+- Request: review everything for problems.
+- Actions: backups made; phone-wifi now uses the WLAN API instead of netsh, goes back to the previous network on every failure, removes a new profile that did not work, checks the phone is really connected, open networks are not auto-joined, needs exactly one device. Bar restarted.
+- Result: test output reviewed (faked main() cases, dummy profiles on the real API, simulated click).
+- Not verified: real switch to another network, real QR wait. Not committed.
+
+## 2026-11-29 13:30 - lid-gpu-saver 0.3.4: NVIDIA stays enabled on battery
+- Request: laptop hot with the lid closed; user approved the fix.
+- Actions: backed up v0.3.3, battery dGpu off -> on, version bump, update.ps1 run elevated.
+- Result: running status version 0.3.4.
+- Not verified: drain in a lid-closed battery run. Not committed.
+
+## 2026-11-30 11:22 - Lenovo Vantage service off, charge threshold read test
+- Request: stop Vantage ads, keep the charge threshold (options A and C).
+- Actions: LenovoVantageService Automatic -> Manual and stopped (elevated); other Lenovo services untouched. Read-only call of ClientGetChargeThreshold in Lenovo's signed PowerRpcClient.dll.
+- Result: service Stopped, its processes gone. Undo: Set-Service LenovoVantageService -StartupType Automatic; Start-Service LenovoVantageService.
+- Not verified: threshold holds after reboot without the service; ads gone. Nothing written to the battery.
+
+## 2026-11-30 11:40 - Charge threshold button dropped
+- Request: do not touch the battery threshold, only silence notifications.
+- Actions: none on the battery; option C stopped after the read test. Vantage service stays Manual/stopped.

@@ -8,7 +8,9 @@ Usage:  pythonw glass-media-bar.py
 import asyncio
 import ctypes
 import json
+import math
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -68,6 +70,8 @@ DEFAULTS = {
     "claude_usage_refresh_seconds_battery": 300,
     "lid_switch": True,                # Lid GPU Saver work-mode switch (top row, left of the EQ editor)
     "lid_saver_dir": r"..\lid-gpu-saver",   # relative to this folder
+    "phone_wifi": True,                # button: join the Wi-Fi the USB-connected phone is on
+    "phone_wifi_dir": r"D:\Tools\phone-wifi",
 }
 AGENT_DIR = os.path.join(HERE, "agent-status")
 
@@ -683,7 +687,62 @@ class LidSwitch:
         return nxt
 
 
-def render(st, vol, pressed, eq=None, lid=None):
+# ---------------------------------------------------------------- phone Wi-Fi button
+# One click runs D:\Tools\phone-wifi once, in a thread: the laptop joins the network the
+# USB-connected phone is on. Nothing runs until the click.
+WIFI_RESULT = {0: "đã kết nối", 2: "chưa thấy điện thoại / ADB",
+               3: "điện thoại chưa vào Wi-Fi", 4: "không thấy mã QR", 5: "không kết nối được",
+               6: "laptop không có Wi-Fi"}
+
+
+def wifi_c(eq_shown, lid_shown):
+    """Centre of the phone Wi-Fi button: left of the lid switch (or in its place)."""
+    x, y = lid_c(eq_shown)
+    return (x - CLOSE_R * 2 - 6 if lid_shown else x, y)
+
+
+class PhoneWifi:
+    def __init__(self, folder):
+        self.py = os.path.join(folder, ".venv", "Scripts", "python.exe")
+        self.script = os.path.join(folder, "phone_wifi.py")
+        self.busy = False
+        self.text = ""
+        self.until = 0.0
+
+    def available(self):
+        return os.path.exists(self.py) and os.path.exists(self.script)
+
+    def view(self):
+        """(busy, text to show now or None)"""
+        return (self.busy, self.text if self.busy or time.time() < self.until else None)
+
+    def start(self):
+        if self.busy:
+            return
+        self.busy, self.text = True, "đang kiểm tra điện thoại..."
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        rc = 1
+        try:
+            p = subprocess.Popen([self.py, "-u", self.script, "--wait"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8",
+                                 errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+            for line in p.stdout:
+                if line.startswith("WAIT_QR"):
+                    self.text = "mở mã QR trên điện thoại"
+                elif line.startswith("RESULT "):   # not EOF: the adb daemon may hold the pipe
+                    rc = int(line.split()[1])
+                    break
+        except Exception:
+            log("phone wifi error: " + traceback.format_exc())
+        log(f"phone wifi: result {rc}")    # never the network name
+        self.text = WIFI_RESULT.get(rc, "lỗi")
+        self.until = time.time() + 6
+        self.busy = False
+
+
+def render(st, vol, pressed, eq=None, lid=None, wifi=None):
     k = UI * SS
     w, h = int(W * k), int(H * k)
 
@@ -744,6 +803,23 @@ def render(st, vol, pressed, eq=None, lid=None):
             d.line([s(ex - 5), s(ey + ly), s(ex + 5), s(ey + ly)], fill=(215, 215, 222), width=lw3)
             d.ellipse([s(ex + kx - 1.6), s(ey + ly - 1.6), s(ex + kx + 1.6), s(ey + ly + 1.6)],
                       fill=(240, 240, 246))
+    if wifi is not None:  # (busy, text to show now)
+        wx, wy = wifi_c(eq is not None, lid is not None)
+        d.ellipse([s(wx - CLOSE_R), s(wy - CLOSE_R), s(wx + CLOSE_R), s(wy + CLOSE_R)],
+                  fill=(255, 255, 255, 34) if pressed != "wifi" else (255, 255, 255, 90))
+        wc = (120, 220, 150) if wifi[0] else (232, 232, 240)
+        # dot and both arcs share one centre, equal gaps, whole glyph centred in the button.
+        # Arcs are polygons from mirrored points: PIL's arc() rounds its box and looks lopsided.
+        oy = wy + 3.2
+        for r0, r1 in ((3.2, 4.6), (6.4, 7.8)):
+            edge = [math.radians(a) for a in range(-45, 46, 3)]
+            pts = ([(wx + r1 * math.sin(a), oy - r1 * math.cos(a)) for a in edge]
+                   + [(wx + r0 * math.sin(a), oy - r0 * math.cos(a)) for a in reversed(edge)])
+            d.polygon([(s(px), s(py)) for px, py in pts], fill=wc)
+        d.ellipse([s(wx - 1.4), s(oy - 1.4), s(wx + 1.4), s(oy + 1.4)], fill=wc)
+        maxw = s(wx - CLOSE_R - PAD - 6)
+        if wifi[1]:
+            toast = "Wi-Fi: " + wifi[1]
     if st["active"]:
         title, artist = st["title"], st["artist"]
     else:
@@ -752,7 +828,9 @@ def render(st, vol, pressed, eq=None, lid=None):
         artist = toast
         f_art = font(FONT_REG, int(s(13)), artist)
     d.text((s(PAD), s(30)), fit(d, title, f_title, maxw), font=f_title, fill=WHITE, anchor="lm")
-    d.text((s(PAD), s(52)), fit(d, artist, f_art, maxw), font=f_art, fill=GREY, anchor="lm")
+    # a Wi-Fi message may use the full width: the buttons end above this row
+    artw = s(W - PAD * 2) if wifi is not None and wifi[1] else maxw
+    d.text((s(PAD), s(52)), fit(d, artist, f_art, artw), font=f_art, fill=GREY, anchor="lm")
 
     # --- close button
     cx, cy = CLOSE_C
@@ -1528,6 +1606,10 @@ class App:
         self.lid = None
         if SETTINGS.get("lid_switch", True):
             self.lid = saver_link()
+        self.wifi = None
+        if SETTINGS.get("phone_wifi", True):
+            pw = PhoneWifi(SETTINGS["phone_wifi_dir"])
+            self.wifi = pw if pw.available() else None
         self.usage = None
         self.usage_cache = (None, None)
         if SETTINGS.get("claude_usage", True):
@@ -1591,10 +1673,12 @@ class App:
         else:
             key = (False, st["active"], st["title"], st["artist"], st["playing"], int(pos),
                    st["dur"], round(self.vol_val, 3), self.pressed,
-                   st.get("repeat"), st.get("repeat_ok"), self.eq_view(), self.lid_view())
+                   st.get("repeat"), st.get("repeat_ok"), self.eq_view(), self.lid_view(),
+                   self.wifi.view() if self.wifi else None)
         if self.body_cache[0] != key:
             img = render_compact(st) if self.compact else render(st, self.vol_val, self.pressed,
-                                                                 self.eq_view(), self.lid_view())
+                                                                 self.eq_view(), self.lid_view(),
+                                                                                 self.wifi.view() if self.wifi else None)
             self.body_cache = (key, img)
         return self.body_cache[1]
 
@@ -1892,6 +1976,8 @@ class App:
 
     def _tick(self):
         now = time.time()
+        if self.wifi is not None and self.wifi.view()[1]:
+            self.last_active = now     # stay expanded until the result has been shown
         if now - self.agents_read >= 1.0:
             self.agents = read_agents()
             self.agents_read = now
@@ -1993,6 +2079,10 @@ class App:
             lx, ly = lid_c(ev is not None)
             if (x - lx) ** 2 + (y - ly) ** 2 <= (CLOSE_R + 3) ** 2:
                 return "lid"
+        if self.wifi is not None:
+            wx, wy = wifi_c(ev is not None, self.lid is not None)
+            if (x - wx) ** 2 + (y - wy) ** 2 <= (CLOSE_R + 3) ** 2:
+                return "wifi"
         if ev is not None:
             ex, ey = EQEDIT_C
             if (x - ex) ** 2 + (y - ey) ** 2 <= (CLOSE_R + 3) ** 2:
@@ -2061,7 +2151,7 @@ class App:
             h = None
         else:
             h = self.hit(x, y)
-        self.pressed = h if h in ("close", "prev", "play", "next", "loop", "eq", "eqedit", "lid") else None
+        self.pressed = h if h in ("close", "prev", "play", "next", "loop", "eq", "eqedit", "lid", "wifi") else None
         if h == "vol":
             self.drag = "vol"
             self.set_vol_from(x)
@@ -2130,6 +2220,8 @@ class App:
                     log(f"lid switch error: {ex}")
                 self.lid_toast_until = time.time() + 2.0
                 self.eq_toast_until = 0
+            elif self.pressed == "wifi":
+                self.wifi.start()
             else:
                 self.media.cmd(self.pressed)
         self.pressed = None
