@@ -31,6 +31,10 @@ namespace LidGpuSaver
         Timer _lidTimer, _acTimer, _scanTimer, _cpuTimer;
         int _pendingLid = -1;
         volatile bool _stopped;
+        volatile bool _lidOpening;          // newest lid event = open: long work stops, OnOpened goes first
+        readonly PowerProbe _probe;
+        DateTime _probeAt = DateTime.MinValue;
+        const int ProbeSeconds = 60;
 
         public string Status = "idle";
 
@@ -42,6 +46,7 @@ namespace LidGpuSaver
             _myPid = System.Diagnostics.Process.GetCurrentProcess().Id;
             Native.ProcessIdToSessionId(_myPid, out _session);
             _cpuCap = new CpuCap(cfg, _session, _myPid);
+            _probe = new PowerProbe(cfg.gpu.dGpuInstanceId);
             _worker = new Thread(Loop) { IsBackground = true, Name = "saver" };
         }
 
@@ -58,7 +63,7 @@ namespace LidGpuSaver
         {
             foreach (var a in _queue.GetConsumingEnumerable())
             {
-                try { a(); }
+                try { if (_lidOpening && _lidClosed) ApplyLid(1); a(); }
                 catch (Exception ex) { Log.Write("ERROR in worker: " + ex); }
             }
         }
@@ -104,6 +109,10 @@ namespace LidGpuSaver
                 return;
             }
             _pendingLid = value;
+            // Opening is not debounced: frozen programs must come back at once, also when a scan or a
+            // profile change is running or queued. A bounce back to closed goes through the timer below.
+            _lidOpening = value != 0;
+            if (_lidOpening) Post(() => { });       // wakes the worker, which handles the open first
             if (_lidTimer == null) _lidTimer = new Timer(_ => { int v = _pendingLid; Post(() => ApplyLid(v)); }, null, Timeout.Infinite, Timeout.Infinite);
             _lidTimer.Change(_cfg.debounceMs, Timeout.Infinite);
         }
@@ -115,7 +124,7 @@ namespace LidGpuSaver
         }
 
         /// Test hook: act as if the lid changed (no baseline, no debounce).
-        public void Simulate(int value) { Post(() => ApplyLid(value)); }
+        public void Simulate(int value) { _lidOpening = value != 0; Post(() => ApplyLid(value)); }
 
         // ------------------------------------------------------------ lid
 
@@ -123,6 +132,7 @@ namespace LidGpuSaver
         {
             bool closed = value == 0;
             if (closed == _lidClosed) return;
+            if (closed && _lidOpening) return;   // opened again while this was queued
             _lidClosed = closed;
             _gen++;
             if (closed) OnClosed(); else OnOpened();
@@ -164,7 +174,17 @@ namespace LidGpuSaver
                 _lastWorkReason = null;
                 Activate(tree, wm);
             }
+            _probe.Reset();
+            _probeAt = DateTime.MinValue;
             ScheduleScan(_cfg.gpuDetector.settleDelayMs);
+        }
+
+        /// One log line a minute while the lid is closed, in every lid mode.
+        void ProbeTick()
+        {
+            if ((DateTime.UtcNow - _probeAt).TotalSeconds < ProbeSeconds) return;
+            _probeAt = DateTime.UtcNow;
+            Log.Write("power: " + _probe.Read());
         }
 
         void OnOpened()
@@ -289,6 +309,7 @@ namespace LidGpuSaver
             string level = forcedLevel ?? LevelFor(root, tree);
             foreach (var t in targets)
             {
+                if (_lidOpening) return;
                 string key = t.Pid + ":" + t.StartTime;
                 if (_frozen.ContainsKey(key)) continue;
                 string ex = Protection.Exemption(t, _cfg, prot, _session, _myPid);
@@ -337,8 +358,10 @@ namespace LidGpuSaver
 
         void Scan()
         {
+            ProbeTick();
             var tree = ProcessTree.Snapshot();
             var wm = _guard.Evaluate(tree, _session);
+            if (_lidOpening) { ScheduleScan(_cfg.gpuDetector.rescanIntervalMs); return; }
             if (wm.On)
             {
                 if (_saving)
@@ -362,8 +385,8 @@ namespace LidGpuSaver
 
                 if (_cfg.gpuDetector.enabled) DetectAndFreeze(tree, wm);
                 var cl = _cfg.cpuLimit;
-                if (cl.enabled && _lidClosed && _saving && (!cl.onlyInSaveMode || CurrentMode() == "save"))
-                    _cpuCap.Scan(tree, wm.SerialHolders);
+                if (cl.enabled && !_lidOpening && _lidClosed && _saving && (!cl.onlyInSaveMode || CurrentMode() == "save"))
+                    _cpuCap.Scan(tree, wm.SerialHolders, () => _lidOpening);
             }
 
             _scansDone++;
@@ -377,8 +400,8 @@ namespace LidGpuSaver
         {
             var d = _cfg.gpuDetector;
             if (d.usePresentMon && _scansDone == 0) Log.Write("note: usePresentMon is not implemented, using GPU counters only");
-            var usage = GpuDetector.Measure(d);
-            if (!_lidClosed || !_saving) return; // lid opened while sampling
+            var usage = GpuDetector.Measure(d, () => _lidOpening);
+            if (_lidOpening || !_lidClosed || !_saving) return; // lid opened while sampling
             var prot = Protection.ProtectedPids(tree, _cfg, wm, _session);
 
             var top = usage.OrderByDescending(kv => kv.Value).Take(6)
@@ -444,7 +467,7 @@ namespace LidGpuSaver
             if (wm.SerialHolders.Count > 0) Log.Write("dry run: serial holders: " + string.Join(",", wm.SerialHolders));
             var prot = Protection.ProtectedPids(tree, cfg, wm, session);
             Log.Write("dry run: protected tree = " + prot.Count + " processes");
-            var usage = GpuDetector.Measure(cfg.gpuDetector);
+            var usage = GpuDetector.Measure(cfg.gpuDetector, () => false);
             foreach (var kv in usage.OrderByDescending(x => x.Value))
             {
                 if (kv.Value < 0.1) continue;

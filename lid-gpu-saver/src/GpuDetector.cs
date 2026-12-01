@@ -15,7 +15,7 @@ namespace LidGpuSaver
 
         /// Average utilisation per PID over `samples` intervals, summed over the configured engine types.
         /// A new PDH query is opened every scan so instances of new processes are always picked up.
-        public static Dictionary<int, double> Measure(DetectorCfg cfg)
+        public static Dictionary<int, double> Measure(DetectorCfg cfg, Func<bool> cancel)
         {
             var sum = new Dictionary<int, double>();
             IntPtr q;
@@ -29,7 +29,8 @@ namespace LidGpuSaver
                 int samples = cfg.samplesPerScan;
                 for (int i = 0; i < samples; i++)
                 {
-                    Thread.Sleep(cfg.sampleIntervalMs);
+                    for (int left = cfg.sampleIntervalMs; left > 0 && !cancel(); left -= 50) Thread.Sleep(Math.Min(50, left));
+                    if (cancel()) return sum;       // caller drops the partial result
                     Native.PdhCollectQueryData(q);
                     foreach (var kv in ReadOnce(c, cfg.engines))
                     {

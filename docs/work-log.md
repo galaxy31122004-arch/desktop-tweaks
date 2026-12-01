@@ -187,3 +187,15 @@
 ## 2026-11-30 11:40 - Charge threshold button dropped
 - Request: do not touch the battery threshold, only silence notifications.
 - Actions: none on the battery; option C stopped after the read test. Vantage service stays Manual/stopped.
+
+## 2026-11-30 21:30 - Commit/push, lid close check (read only)
+- Request: commit and push; check the lid close problem seen earlier.
+- Actions: scanned pending changes for saved Wi-Fi names and secrets, committed and pushed 2b9c840. Read LidGpuSaver log, System events, battery report.
+- Result on 0.3.4: lid closed on battery about 7.2 W average (12:48-16:04, includes 10 min lid open), standby 0.63 W, but 17.1 W (17:59-20:25, saving, GPU snapshots almost all 0%) until critical battery at 20:25. At 17:51:46 the lid opened but LID_OPENED was handled 69 s later; the following close took until 17:59:48 to apply fully.
+- Not verified: cause of the slowdown and of the 17 W run; no code or setting changed.
+
+## 2026-11-30 21:33 - lid-gpu-saver 0.3.5
+- Request: user approved the lid open fix and power logging.
+- Actions: backed up v0.3.4; changed Saver, GpuDetector, CpuCap, Program, added PowerProbe; update.ps1 run elevated.
+- Result: simulated open in the middle of a 20 s scan: dummy process thawed after 16.2 s on 0.3.4, under 0.02 s on 0.3.5. Running version 0.3.5.
+- Not verified: real lid close/open, bounce open-close, slow resume, cause of the 17 W run. Not committed.

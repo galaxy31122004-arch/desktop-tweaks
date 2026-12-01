@@ -27,7 +27,7 @@ namespace LidGpuSaver
         public int Count { get { return _capped.Count; } }
 
         /// Measures CPU since the previous call; puts processes over the threshold into the capped job.
-        public void Scan(ProcessTree tree, HashSet<int> serialHolders)
+        public void Scan(ProcessTree tree, HashSet<int> serialHolders, Func<bool> cancel)
         {
             var c = _cfg.cpuLimit;
             var exempt = ExemptPids(tree, serialHolders);
@@ -37,6 +37,7 @@ namespace LidGpuSaver
             var added = new List<string>();
             foreach (var p in tree.ByPid.Values)
             {
+                if (cancel()) break;                // lid opening: the caller lifts every cap next
                 if (p.Session != _session || p.Pid <= 4 || p.Pid == _myPid || p.StartTime == 0) continue;
                 long t = CpuTime(p.Pid);
                 if (t < 0) continue;

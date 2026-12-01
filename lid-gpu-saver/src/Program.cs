@@ -11,7 +11,7 @@ namespace LidGpuSaver
 {
     static class Program
     {
-        public const string Version = "0.3.4";
+        public const string Version = "0.3.5";
 
         [STAThread]
         static int Main(string[] args)
@@ -120,9 +120,9 @@ namespace LidGpuSaver
                 ProcInfo pi;
                 if (!tree.ByPid.TryGetValue(pid, out pi)) { Log.Write("no such pid"); return 1; }
                 only.ByPid[pid] = pi;
-                cap.Scan(only, new System.Collections.Generic.HashSet<int>());   // baseline
+                cap.Scan(only, new System.Collections.Generic.HashSet<int>(), () => false);   // baseline
                 Thread.Sleep(1000);
-                cap.Scan(only, new System.Collections.Generic.HashSet<int>());   // caps it
+                cap.Scan(only, new System.Collections.Generic.HashSet<int>(), () => false);   // caps it
                 Log.Write("test-cpucap: capped=" + cap.Count + ", with cap " + measure().ToString("0") + "% of one core (cap = "
                           + cfg.cpuLimit.capPercentOfMachine + "% of " + Environment.ProcessorCount + " CPUs)");
                 cap.Release();
@@ -227,15 +227,15 @@ namespace LidGpuSaver
             _cfg = cfg; _saver = saver;
             var menu = new ContextMenuStrip();
             _status = new ToolStripMenuItem("...") { Enabled = false };
-            _work = new ToolStripMenuItem("Cháº¿ Ä‘á»™ lÃ m viá»‡c (gáº­p mÃ¡y chá»‰ táº¯t mÃ n hÃ¬nh)", null, (s, e) => Toggle("work"));
-            _off = new ToolStripMenuItem("Ã‰p táº¯t cháº¿ Ä‘á»™ lÃ m viá»‡c (tiáº¿t kiá»‡m tá»‘i Ä‘a)", null, (s, e) => Toggle("save"));
+            _work = new ToolStripMenuItem("Chế độ làm việc (gập máy chỉ tắt màn hình)", null, (s, e) => Toggle("work"));
+            _off = new ToolStripMenuItem("Ép tắt chế độ làm việc (tiết kiệm tối đa)", null, (s, e) => Toggle("save"));
             menu.Items.Add(_status);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(_work);
             menu.Items.Add(_off);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Má»Ÿ log", null, (s, e) => { try { Process.Start(cfg.Resolve(cfg.logPath)); } catch { } });
-            menu.Items.Add("ThoÃ¡t (khÃ´i phá»¥c má»i thá»©)", null, (s, e) => Application.Exit());
+            menu.Items.Add("Mở log", null, (s, e) => { try { Process.Start(cfg.Resolve(cfg.logPath)); } catch { } });
+            menu.Items.Add("Thoát (khôi phục mọi thứ)", null, (s, e) => Application.Exit());
             menu.Opening += (s, e) => Refresh();
             _icon = new NotifyIcon { Icon = MakeIcon(), Text = "Lid GPU Saver " + Program.Version, ContextMenuStrip = menu, Visible = true };
         }
