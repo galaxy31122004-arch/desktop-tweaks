@@ -260,3 +260,8 @@
 - Thực hiện: backup versions\lid-gpu-saver\v0.3.5\ (src, exe, config, README, VERSION); src\Controllers.cs Run(): đọc stdout/stderr bất đồng bộ, quá 15 s thì kill và ghi log `command timeout`; Program.Version/VERSION 0.3.6; CHANGELOG; known-issues. Test harness ở scratchpad; update.ps1 chạy với quyền admin.
 - Kết quả: lệnh treo 40 s bị kill đúng sau 15,0 s, tiến trình con không còn sót; powercfg bình thường vẫn chạy (exit 0). LidGpuSaver v0.3.6 chạy (PID 29956, admin), profile AC áp dụng (OVERLAY_SCHEME_MAX exit 0), status.json version 0.3.6.
 - Chưa kiểm chứng: trường hợp powercfg treo thật trên máy (chưa tái hiện được); vì sao powercfg treo sau resume. Dòng "RECOVERY: lifted 30 per-process CPU cap(s)" lúc khởi động chỉ đếm các job riêng còn tồn tại (đã gỡ cap trước đó), không phải cap bị kẹt.
+
+## 2026-12-17 21:15 — Push lên GitHub
+- Yêu cầu: user bảo push lên git.
+- Thực hiện: nhánh mới lid-gpu-saver-0.3.6 từ main; commit 2cf3eb6 gồm lid-gpu-saver 0.3.6 và các thay đổi media-controller 0.30.0-0.38.1 chưa commit từ các phiên trước; không đưa file 672f2f6d-...mp4 (video quay màn hình). Đã quét secret, không thấy. git push -u origin lid-gpu-saver-0.3.6.
+- Chưa làm: chưa merge vào main, chưa mở PR.
