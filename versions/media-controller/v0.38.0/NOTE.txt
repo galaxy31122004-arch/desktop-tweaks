@@ -1,0 +1,1 @@
+0.38.0 copy not taken before the 0.38.1 edits; 0.38.1 only changed: draw-v2.py (LENS stamp, handle colour, hammer handle 7->6, smaller impact star, star 1 px left), glass-media-bar.py (CRAB_TEXT_X +4 -> +8, crab layer clipped at CRAB_TEXT_X - 3), clawd.ase regenerated.

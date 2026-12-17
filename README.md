@@ -19,7 +19,7 @@ Workspace for personal Windows desktop tooling on this laptop (Lenovo 21DC004JUS
 - Media bar: `media-controller\settings.json`.
 
 ## License
-MIT, see `LICENSE`. Old copies in `versions\media-controller\` up to 0.25.7 are not covered (early ones were GPL-3.0 derived).
+MIT, see `LICENSE`. Clawd's animation is `media-controller\clawd-art\clawd.ase` (edit it in LibreSprite, see the README there). `media-controller\clawd.py` is ported from ClaudeBar (MIT, Daniel Ibraev), licence in `media-controller\third_party\claudebar\`. Old copies in `versions\media-controller\` up to 0.25.7 are not covered (early ones were GPL-3.0 derived).
 
 ## Agent
 Managed by AGENTS.md (CLAUDE.md imports it).

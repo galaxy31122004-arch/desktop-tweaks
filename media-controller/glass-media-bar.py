@@ -935,25 +935,47 @@ def read_agents():
     except OSError:
         return out
     for fn in names:
+        p = os.path.join(AGENT_DIR, fn)
+        if fn.endswith(".info") and fn[:-5] + ".json" not in names:
+            try:   # side file of a session that ended without SessionEnd: drop after a day
+                if now - os.path.getmtime(p) > 86400:
+                    os.remove(p)
+            except OSError:
+                pass
         if not fn.endswith(".json"):
             continue
-        p = os.path.join(AGENT_DIR, fn)
         try:
             with open(p, encoding="utf-8") as f:
                 a = json.load(f)
         except Exception:
             continue
         age = now - float(a.get("ts", 0))
-        if age > (done_max if a.get("state") == "done" else run_max):
+        if age > (done_max if a.get("state") in ("done", "ready") else run_max):
             continue
         a["path"] = p
+        try:   # model / context / cost, written by ~/.claude/statusline.ps1 (Claude only)
+            with open(p[:-5] + ".info", encoding="utf-8-sig") as f:
+                a["info"] = json.load(f)
+        except Exception:
+            a["info"] = None
         out.append(a)
     out.sort(key=lambda a: a.get("ts", 0))
     return out[-6:]
 
 
+CRAB_H = 66        # the single "crab" card above the bar (one card, however many sessions)
+
+
 def agents_height(n):
-    return AG_PADV * 2 + n * ROW if n else 0
+    return CRAB_H if n else 0
+
+
+_PRIO = {"needs": 3, "running": 2, "done": 1, "ready": 0}
+
+
+def pick_agent(agents):
+    """The one session the crab shows: needs you > working > done > ready, newest first."""
+    return max(agents, key=lambda a: (_PRIO.get(a.get("state"), 0), a.get("ts", 0)))
 
 
 _glass_cache = {}
@@ -1095,56 +1117,241 @@ def render_compact(st):
 
 _agents_cache = (None, None)
 
+# Clawd, the pixel mascot: ported from ClaudeBar (MIT), see clawd.py.
+import clawd as _clawd
+import clawd_art as _clawd_art
+CLAWD_ART = os.path.join(HERE, "clawd-art", "clawd.ase")   # drawn in LibreSprite; tags = moods
 
-def render_agents(agents, phase):
-    """Static rows are cached; only the bouncing dots are redrawn each frame."""
+CODEX_BODY = (122, 150, 235, 255)
+CLAWD_P = 3.2            # logical size of one sprite pixel
+CRAB_TEXT_X = PAD * 0.7 + 36 * CLAWD_P * _clawd_art.ART_SCALE + 8   # right of Clawd + his props
+_clawds = {}
+CRAB_TAP = {"mood": None, "until": 0.0}         # set by a tap (App), read by the renderer
+
+
+NEEDS_COL = (245, 190, 95)
+VERBS = ("Thinking", "Finagling", "Hustling", "Pondering", "Tinkering", "Brewing", "Noodling")
+
+
+def _elapsed(sec):
+    sec = int(max(0, sec))
+    return f"{sec}s" if sec < 60 else (f"{sec // 60}m {sec % 60:02d}s" if sec < 3600
+                                       else f"{sec // 3600}h {sec % 3600 // 60:02d}m")
+
+
+def _crab_lines(a, t):
+    """(title, title colour, subtitle) for the shown session at time t."""
+    st = a.get("state")
+    if st == "needs":
+        msg = a.get("message") or "Claude is asking for permission"
+        return "Needs you", NEEDS_COL, msg
+    if st == "done":
+        return "Done!", DONE_COL, "All finished"
+    if st == "ready":
+        return "Ready", WHITE, "Waiting for your prompt"
+    started = float(a.get("started") or a.get("ts") or t)
+    verb = VERBS[int((t - started) // 6 + started) % len(VERBS)]
+    dots = "." * (int(t * 2) % 4)
+    act = a.get("activity") or "Working"
+    return verb + dots, WHITE, f"{act} · {_elapsed(t - started)}"
+
+
+TYPING_ACTS = ("Editing files", "Writing files", "Editing notebook")
+SEARCH_ACTS = ("Reading files", "Searching code", "Searching files", "Reading the web",
+               "Searching the web")
+COOKING_VERBS = ("Noodling", "Brewing")
+WORK_FALLBACK = {"typing": "working", "searching": "working", "thinking": "working",
+                 "cooking": "working"}
+MEDIA_PLAYING = {"on": False}                    # set by App.tick from the media session
+
+
+def crab_mood(a, t):
+    """Clawd's mood for the shown session (a tap overrides it for a few seconds).
+    While Claude works the scene follows the tool: typing on a laptop (edits), detective
+    (reading / searching), thinking (prompt just sent), cooking (Noodling / Brewing), hammer."""
+    if CRAB_TAP["mood"] and t < CRAB_TAP["until"]:
+        return CRAB_TAP["mood"]
+    st = a.get("state")
+    inf = a.get("info") or {}
+    if st == "needs":
+        return "attention"
+    if st == "running":
+        act = a.get("activity") or ""
+        if act in TYPING_ACTS:
+            return "typing"
+        if act in SEARCH_ACTS:
+            return "searching"
+        if _crab_lines(a, t)[0].rstrip(".") in COOKING_VERBS:
+            return "cooking"
+        return "working" if act else "thinking"
+    if float(inf.get("ctx_pct") or 0) >= 80:
+        return "worried"
+    age = t - float(a.get("ts") or t)
+    if st == "done":
+        if age < 8:
+            return "happy"
+    if MEDIA_PLAYING["on"]:
+        return "jam"                                 # headphones on while music plays
+    return "sleepy" if age > 300 else "idle"
+
+
+def _draw_crab(img, a, t):
+    """Draw Clawd straight onto the final-scale card so his pixels stay crisp."""
+    tool = a.get("tool") or "claude"
+    c = _clawds.get(tool)
+    if c is None:
+        body = CODEX_BODY if tool == "codex" else _clawd.ORANGE
+        c = _clawd.Clawd(body)
+        if os.path.exists(CLAWD_ART):   # the LibreSprite file wins for every mood it has a tag for
+            recolor = {_clawd.ORANGE[:3]: body[:3]} if tool == "codex" else None
+            c = _clawd_art.SpriteClawd(CLAWD_ART, c, recolor)
+            if c.error:
+                log("clawd.ase: " + c.error)
+        _clawds[tool] = c
+    mood = crab_mood(a, t)
+    if not (isinstance(c, _clawd_art.SpriteClawd) and c.has(mood)):
+        mood = WORK_FALLBACK.get(mood, mood)        # the code-drawn Clawd only knows "working"
+    c.set_mood(mood, t)
+    p = max(2, round(CLAWD_P * UI))
+    ox = int(PAD * 0.7 * UI)
+    row_h = int(CRAB_H * UI)
+    oy = (row_h - _clawd.ROWS * p) // 2 + p // 2
+    # Clawd + props only, and never over the text whatever the rounding of his pixel size
+    layer = Image.new("RGBA", (min(img.width, ox + 31 * p, int((CRAB_TEXT_X - 3) * UI)), row_h), (0, 0, 0, 0))
+    c.draw(layer, ox, oy, p, t)
+    img.alpha_composite(layer)
+
+
+def render_agents(agents, t, info=False, usage=None):
+    """One glass card with the crab for the most important session. The text layer is cached
+    (it changes a few times a second); the crab is redrawn every frame. info=True (after a tap)
+    shows model / context / session cost instead of the state text."""
     global _agents_cache
-    import math
-    key = tuple((a.get("tool"), a.get("name"), a.get("state")) for a in agents)
-    if _agents_cache[0] != key:
-        _agents_cache = (key, _render_agents_static(agents))
+    a = pick_agent(agents)
+    if info:
+        inf = a.get("info") or {}
+        key = ("info", a.get("tool"), json.dumps(inf, sort_keys=True), usage)
+        if _agents_cache[0] != key:
+            _agents_cache = (key, _render_crab_info(a, inf, usage))
+    else:
+        title, tcol, sub = _crab_lines(a, t)
+        others = sum(1 for b in agents if b is not a and b.get("state") in ("running", "needs"))
+        key = (a.get("tool"), a.get("name"), a.get("state"), title, sub, others, usage)
+        if _agents_cache[0] != key:
+            _agents_cache = (key, _render_crab_static(a, title, tcol, sub, others, usage))
     img = _agents_cache[1].copy()
-    k = UI * SS
-    pw_, ph_ = 32, 18  # logical patch around the dots
-    for i, a in enumerate(agents):
-        if a.get("state") == "done":
-            continue
-        patch = Image.new("RGBA", (int(pw_ * k), int(ph_ * k)), (0, 0, 0, 0))
-        d = ImageDraw.Draw(patch)
-        cy = ph_ / 2 + 2
-        for j in range(3):
-            dx = 6 + j * 8
-            lift = max(0.0, math.sin(phase * 2 * math.pi - j * 0.9)) * 4.5
-            r = 2.4
-            d.ellipse([(dx - r) * k, (cy - lift - r) * k, (dx + r) * k, (cy - lift + r) * k], fill=WHITE)
-        patch = patch.resize((int(pw_ * UI), int(ph_ * UI)), Image.LANCZOS)
-        x = int((W - PAD - 28) * UI)
-        y = int((AG_PADV + ROW * i + ROW / 2 - ph_ / 2 - 2) * UI)
-        img.alpha_composite(patch, (x, y))
+    _draw_crab(img, a, t)
     return img
 
 
-def _render_agents_static(agents):
+def _tok(n):
+    n = float(n or 0)
+    if n >= 1e6:
+        return f"{n / 1e6:.1f}".rstrip("0").rstrip(".") + "M"
+    return f"{n / 1e3:.0f}k" if n >= 1e3 else f"{n:.0f}"
+
+
+def _crab_card(usage):
+    """Glass card for Clawd; with usage (a ClaudeUsage view) the session / weekly rows go
+    underneath in the same card. Returns (img, draw, k, total logical height)."""
     k = UI * SS
-    h = agents_height(len(agents))
-    img, d = glass(int(W * k), int(h * k), int(16 * k))
-    f_name = font(FONT_REG, int(12.5 * k))
-    f_tag = font(FONT_REG, int(10 * k))
-    for i, a in enumerate(agents):
-        cy = AG_PADV + ROW * i + ROW / 2
-        tag = "Codex" if a.get("tool") == "codex" else "Claude"
-        tw = d.textlength(tag, font=f_tag) / k
-        d.text((PAD * k, cy * k), tag, font=f_tag, fill=GREY, anchor="lm")
-        name = str(a.get("name", "?"))
-        fn = font(FONT_REG, int(12.5 * k), name) if any(ord(c) > 0x2E7F for c in name) else f_name
-        d.text(((PAD + tw + 8) * k, cy * k), fit(d, name, fn, (W - PAD * 2 - tw - 8 - 34) * k),
-               font=fn, fill=WHITE, anchor="lm")
-        rx = W - PAD
-        if a.get("state") == "done":
-            lw = max(1, int(2 * k))
-            d.line([((rx - 16) * k, cy * k), ((rx - 11) * k, (cy + 5) * k), ((rx - 2) * k, (cy - 5) * k)],
-                   fill=DONE_COL, width=lw, joint="curve")
-    return img.resize((int(W * UI), int(h * UI)), Image.LANCZOS)
+    if usage is None:
+        img, d = glass(int(W * k), int(CRAB_H * k), int(CRAB_H / 2 * k))
+        return img, d, k, CRAB_H
+    h = CRAB_H + USAGE_BODY_H
+    img, d = glass(int(W * k), int(h * k), int(18 * k))
+    _draw_usage_body(d, k, usage, USAGE_MERGE_DY)
+    return img, d, k, h
+
+
+def crab_card_height(usage_on):
+    return CRAB_H + (USAGE_BODY_H if usage_on else 0)
+
+
+def _render_crab_info(a, inf, usage=None):
+    img, d, k, full_h = _crab_card(usage)
+    h = CRAB_H
+    x = CRAB_TEXT_X
+    right = W - PAD
+    f_cap = font(FONT_SEMI, int(8.5 * k))
+    f_val = font(FONT_SEMI, int(12.5 * k))
+    f_small = font(FONT_REG, int(11 * k))
+    if not inf:
+        msg = "No model info for Codex" if a.get("tool") == "codex" else "Model info appears after the next reply"
+        d.text((x * k, h / 2 * k), fit(d, msg, f_small, (right - x) * k), font=f_small, fill=GREY, anchor="lm")
+        return img.resize((int(W * UI), int(full_h * UI)), Image.LANCZOS)
+    span = right - x
+    widths = (span * 0.37, span * 0.35, span * 0.28)     # model | context | session
+    cap_y, val_y = h / 2 - 8, h / 2 + 8
+
+    def cap(cx, text):
+        d.text((cx * k, cap_y * k), text, font=f_cap, fill=GREY, anchor="lm")
+        return d.textlength(text, font=f_cap) / k
+
+    # model (+ effort)
+    eff = str(inf.get("effort") or "").upper()
+    mcap = "MODEL" + (f" · {eff}" if eff else "")
+    d.text((x * k, cap_y * k), fit(d, mcap, f_cap, (widths[0] - 6) * k), font=f_cap, fill=GREY, anchor="lm")
+    d.text((x * k, val_y * k), fit(d, str(inf.get("model") or "?"), f_val, (widths[0] - 5) * k),
+           font=f_val, fill=WHITE, anchor="lm")
+    # context: caption + small % bar beside it, used/size below
+    cx = x + widths[0]
+    pct = float(inf.get("ctx_pct") or 0)
+    bx = cx + cap(cx, "CONTEXT") + 5
+    bw = min(26, cx + widths[1] - 6 - bx)
+    if bw > 8:
+        d.rounded_rectangle([bx * k, (cap_y - 1.6) * k, (bx + bw) * k, (cap_y + 1.6) * k],
+                            radius=1.6 * k, fill=TRACK)
+        if pct > 0:
+            d.rounded_rectangle([bx * k, (cap_y - 1.6) * k, (bx + max(3.2, bw * min(pct, 100) / 100)) * k,
+                                 (cap_y + 1.6) * k], radius=1.6 * k, fill=_pct_col(pct))
+    ctx = f"{_tok(inf.get('ctx_used'))}/{_tok(inf.get('ctx_size'))}"
+    d.text((cx * k, val_y * k), fit(d, ctx, f_val, (widths[1] - 5) * k), font=f_val, fill=WHITE, anchor="lm")
+    # session: cost, lines changed in the caption when it fits
+    sx = cx + widths[1]
+    lines = f"SESSION  +{inf.get('lines_add') or 0} −{inf.get('lines_del') or 0}"
+    cap(sx, lines if d.textlength(lines, font=f_cap) / k <= right - sx else "SESSION")
+    cost = inf.get("cost")
+    val = f"${float(cost):.2f}" if cost is not None else "?"
+    d.text((sx * k, val_y * k), fit(d, val, f_val, (right - sx) * k), font=f_val, fill=WHITE, anchor="lm")
+    return img.resize((int(W * UI), int(full_h * UI)), Image.LANCZOS)
+
+
+def _render_crab_static(a, title, tcol, sub, others, usage=None):
+    img, d, k, full_h = _crab_card(usage)
+    h = CRAB_H
+    x = CRAB_TEXT_X
+    f_title = font(FONT_SEMI, int(13.5 * k))
+    f_sub = font(FONT_REG, int(11 * k), sub)
+    f_tag = font(FONT_REG, int(10.5 * k))
+    name = str(a.get("name", "?"))
+    tag = ("Codex" if a.get("tool") == "codex" else "Claude") + " · " + name
+    if others:
+        tag = f"+{others}  " + tag
+    right = W - PAD
+    if a.get("state") in ("done", "ready"):     # small "x" to dismiss
+        cy = h / 2
+        lw = max(1, int(1.6 * k))
+        for s in (1, -1):
+            d.line([((right - 9) * k, (cy - 4.5 * s) * k), (right * k, (cy + 4.5 * s) * k)],
+                   fill=GREY, width=lw)
+        right -= 18
+    tw = d.textlength(title, font=f_title) / k
+    tw_fixed = d.textlength(title.rstrip("."), font=f_title) / k + 14   # no jitter from the dots
+    d.text((x * k, (h / 2 - 7.5) * k), title, font=f_title, fill=tcol, anchor="lm")
+    ft = font(FONT_REG, int(10.5 * k), tag) if any(ord(c) > 0x2E7F for c in tag) else f_tag
+    tx = x + max(tw, tw_fixed) + 8
+    inc = usage_incident(usage)
+    if inc and right - tx > 40:     # Claude incident: replaces the project tag, with a dot
+        txt = fit(d, inc[0], ft, (right - tx - 10) * k)
+        d.text((right * k, (h / 2 - 7.5) * k), txt, font=ft, fill=inc[1], anchor="rm")
+        dx_ = right - d.textlength(txt, font=ft) / k - 7
+        d.ellipse([(dx_ - 3) * k, (h / 2 - 10.5) * k, (dx_ + 3) * k, (h / 2 - 4.5) * k], fill=inc[1])
+    elif right - tx > 30:
+        tag = fit(d, tag, ft, (right - tx) * k)
+        d.text((right * k, (h / 2 - 7.5) * k), tag, font=ft, fill=GREY, anchor="rm")
+    d.text((x * k, (h / 2 + 7.5) * k), fit(d, sub, f_sub, (right - x) * k), font=f_sub, fill=GREY, anchor="lm")
+    return img.resize((int(W * UI), int(full_h * UI)), Image.LANCZOS)
 
 
 # ---------------------------------------------------------------- EQ panel (glass, opens above the bar)
@@ -1232,8 +1439,6 @@ def render_usage(view):
     img, d = glass(int(W * k), int(USAGE_H * k), int(18 * k))
     f_title = font(FONT_SEMI, int(12.5 * k))
     f_small = font(FONT_REG, int(10 * k))
-    f_pct = font(FONT_SEMI, int(15 * k))
-    f_tiny = font(FONT_REG, int(9.5 * k))
     d.text((PAD * k, 17 * k), "Claude", font=f_title, fill=WHITE, anchor="lm")
     if status:
         ind, text = status
@@ -1244,26 +1449,47 @@ def render_usage(view):
         d.text((tx * k, 17 * k), text, font=f_small, fill=GREY, anchor="lm")
         r = 3.2
         d.ellipse([(tx - 10 - r) * k, (17 - r) * k, (tx - 10 + r) * k, (17 + r) * k], fill=col)
+    _draw_usage_body(d, k, view, 0)
+    return img.resize((int(W * UI), int(USAGE_H * UI)), Image.LANCZOS)
+
+
+USAGE_BODY_H = 48    # session / weekly rows (logical) when they sit under Clawd in one card
+USAGE_MERGE_DY = CRAB_H + 10 - 41   # shifts the usage rows (label row at 41) to just under Clawd
+
+
+def _draw_usage_body(d, k, view, dy):
+    """Session / weekly columns of the usage card, shifted down by dy (logical px)."""
+    status, session, weekly, error = view
+    f_small = font(FONT_REG, int(10 * k))
+    f_pct = font(FONT_SEMI, int(15 * k))
+    f_tiny = font(FONT_REG, int(9.5 * k))
     colw = (W - 2 * PAD - 16) / 2
     if error and not session:
-        d.text((PAD * k, 48 * k), error, font=f_small, fill=GREY, anchor="lm")
+        d.text((PAD * k, (48 + dy) * k), error, font=f_small, fill=GREY, anchor="lm")
     for i, (label, val) in enumerate((("Session · 5h", session), ("Weekly", weekly))):
         if not val:
             continue
         x0 = PAD + i * (colw + 16)
         pct, ra = val
-        d.text((x0 * k, 41 * k), label, font=f_small, fill=GREY, anchor="lm")
-        d.text(((x0 + colw) * k, 41 * k), f"{pct:.0f}%", font=f_pct, fill=_pct_col(pct), anchor="rm")
-        by = 54
+        d.text((x0 * k, (41 + dy) * k), label, font=f_small, fill=GREY, anchor="lm")
+        d.text(((x0 + colw) * k, (41 + dy) * k), f"{pct:.0f}%", font=f_pct, fill=_pct_col(pct), anchor="rm")
+        by = 54 + dy
         d.rounded_rectangle([x0 * k, by * k, (x0 + colw) * k, (by + 4) * k], radius=2 * k, fill=TRACK)
         fw = colw * max(0.0, min(1.0, pct / 100))
         if fw > 0.5:
             d.rounded_rectangle([x0 * k, by * k, (x0 + max(fw, 4)) * k, (by + 4) * k], radius=2 * k,
                                 fill=_pct_col(pct))
-        d.text((x0 * k, 68 * k), _fmt_reset(ra), font=f_tiny, fill=GREY, anchor="lm")
+        d.text((x0 * k, (68 + dy) * k), _fmt_reset(ra), font=f_tiny, fill=GREY, anchor="lm")
     if error and session:   # stale numbers: say so quietly
-        d.text(((W - PAD) * k, 68 * k), "stale", font=f_tiny, fill=WARN_COL, anchor="rm")
-    return img.resize((int(W * UI), int(USAGE_H * UI)), Image.LANCZOS)
+        d.text(((W - PAD) * k, (68 + dy) * k), "stale", font=f_tiny, fill=WARN_COL, anchor="rm")
+
+
+def usage_incident(usage):
+    """(text, colour) of a status.claude.com incident, or None (shown in Clawd's row)."""
+    status = usage[0] if usage else None
+    if not status or status[0] in ("none", "unknown"):
+        return None
+    return status[1], WARN_COL if status[0] in ("minor", "maintenance") else BAD_COL
 
 
 EQP_H = 294
@@ -1703,9 +1929,9 @@ class App:
         """Pixel height draw() would give the window for the current state."""
         gap = int(GAP * UI)
         h = 0
-        if self.agents:
-            h += int(agents_height(len(self.agents)) * UI) + gap
-        if self.usage is not None:
+        if self.agents:      # Clawd card, with the usage rows inside it when usage is on
+            h += int(crab_card_height(self.usage is not None) * UI) + gap
+        elif self.usage is not None:
             h += int(USAGE_H * UI) + gap
         if self.eqp is not None and not self.compact:
             h += int(EQP_H * UI) + gap
@@ -1738,15 +1964,17 @@ class App:
         cards, layers = [], []
         ly, py = 0.0, 0    # logical y / pixel y of the next card
         self.ag_off = 0.0
-        if self.agents:
-            panel = render_agents(self.agents, (time.time() * 1.1) % 1.0)
-            ah = agents_height(len(self.agents))
-            cards.append((ly, ah, 16))
+        if self.agents:   # one Claude card: Clawd on top, usage rows (if on) underneath
+            now = time.time()
+            uv = self.usage.view() if self.usage is not None else None
+            panel = render_agents(self.agents, now, getattr(self, "crab_info_until", 0) > now, uv)
+            ah = crab_card_height(uv is not None)
+            cards.append((ly, ah, 18 if uv is not None else CRAB_H / 2))
             layers.append((panel, py))
             ly += ah + GAP
             py += panel.height + int(GAP * UI)
             self.ag_off = ly
-        if self.usage is not None:   # stays open even when the media bar is collapsed
+        elif self.usage is not None:   # stays open even when the media bar is collapsed
             uv = self.usage.view()
             if self.usage_cache[0] != uv:
                 self.usage_cache = (uv, render_usage(uv))
@@ -2008,11 +2236,19 @@ class App:
                 self.usage.wake.set()   # after resume: refresh soon
             log("display/power change: checking position")
             self.keep_visible()
+        try:
+            MEDIA_PLAYING["on"] = bool(self.media.state.get("playing"))
+        except Exception:
+            MEDIA_PLAYING["on"] = False
         self.draw()
-        running = any(a.get("state") != "done" for a in self.agents)
-        if running:
+        running = any(a.get("state") in ("running", "needs") for a in self.agents)
+        lively = self.agents and (running or now < CRAB_TAP["until"]
+                                  or crab_mood(pick_agent(self.agents), now) == "happy")
+        if lively:
             fps = SETTINGS["anim_fps_battery" if self.on_battery else "anim_fps"]
             delay = int(1000 / max(1, fps))
+        elif self.agents:      # idle / sleepy Clawd: blinks and "z" at a calm rate
+            delay = 500 if self.on_battery else 125
         else:
             delay = 1000 if self.compact else 500
         self.root.after(delay, self.tick)
@@ -2136,16 +2372,18 @@ class App:
             self.draw()
             return
         x, y = e.x / UI, e.y / UI - self.top_off
-        if y < 0:  # agent list: click a finished row to dismiss it, otherwise drag
-            i = int((e.y / UI - AG_PADV) // ROW)
-            if 0 <= i < len(self.agents) and self.agents[i].get("state") == "done" and x > W - PAD - 30:
+        if y < 0:  # crab card: the "x" dismisses a finished/idle session, otherwise drag
+            in_row = e.y / UI < CRAB_H          # Clawd's row (usage rows below it only drag)
+            a = pick_agent(self.agents) if self.agents and in_row else None
+            if a is not None and a.get("state") in ("done", "ready") and x > W - PAD - 24:
                 try:
-                    os.remove(self.agents[i]["path"])
+                    os.remove(a["path"])
                 except OSError:
                     pass
                 self.agents = read_agents()
                 self.draw()
                 return
+            self.crab_press = (e.x_root, e.y_root) if a is not None else None   # tap = info view
             h = None
         elif self.compact:
             h = None
@@ -2202,6 +2440,28 @@ class App:
                 return
             self.draw()
             return
+        cp, self.crab_press = getattr(self, "crab_press", None), None
+        if cp and abs(e.x_root - cp[0]) <= 4 and abs(e.y_root - cp[1]) <= 4:
+            now = time.time()
+            self.crab_info_until = 0 if getattr(self, "crab_info_until", 0) > now else now + 8
+            try:   # Clawd reacts to the tap (random mood; 3 quick taps dizzy, 5 party)
+                if not hasattr(self, "pokes"):
+                    self.pokes = _clawd.Pokes()
+                st = self.media.state
+                ps = _PowerStatus()
+                ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(ps))
+                charging = ps.ACLineStatus == 1 and ps.BatteryLifePercent <= 100 and bool(ps.BatteryFlag & 8)
+                five = None
+                if self.usage is not None:
+                    five = ((getattr(self.usage, "data", None) or {}).get("session") or (None,))[0]
+                env = {"music": (st.get("artist") or st.get("title")) if st.get("playing") else "",
+                       "charging": charging, "battery": ps.BatteryLifePercent, "five_pct": five}
+                mood, until, _quip = self.pokes.poke(now, env)
+                CRAB_TAP["mood"], CRAB_TAP["until"] = mood, until
+                if mood in ("dizzy", "party"):
+                    self.crab_info_until = 0     # secret moods: keep the card on Clawd's state
+            except Exception:
+                log("poke error: " + traceback.format_exc())
         h = self.hit(e.x / UI, e.y / UI - self.top_off)
         if self.pressed and h == self.pressed:
             if self.pressed == "close":

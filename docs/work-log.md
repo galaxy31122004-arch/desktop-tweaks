@@ -199,3 +199,64 @@
 - Actions: backed up v0.3.4; changed Saver, GpuDetector, CpuCap, Program, added PowerProbe; update.ps1 run elevated.
 - Result: simulated open in the middle of a 20 s scan: dummy process thawed after 16.2 s on 0.3.4, under 0.02 s on 0.3.5. Running version 0.3.5.
 - Not verified: real lid close/open, bounce open-close, slow resume, cause of the 17 W run. Not committed.
+
+## 2026-12-02 17:58 - media-controller 0.30.0: pixel crab card for Claude/Codex
+- Request: user sent a video of a Touch Bar pixel crab showing Claude Code state (Ready / Thinking / Needs you / Done) and wanted the same on the glass bar; chose all states (extra hooks) and then a single crab above the bar.
+- Actions: reference video moved from C:\Users\letha\Downloads to D:\Downloads\glassbar-reference\reference.mp4. Backed up glass-media-bar.py, agent-status.py, VERSION and ~/.claude/settings.json to versions\media-controller\v0.29.2\. Rewrote agent-status.py (states ready/tool/post/needs), replaced the agent list renderer with one crab card, added SessionStart, PreToolUse, PostToolUse and Notification (permission_prompt|elicitation_dialog) hooks to ~/.claude/settings.json. VERSION 0.30.0, CHANGELOG. Restarted the bar.
+- Result: offline render of all five states looks right; simulated hook sequence gives the expected states (idle notification after Done is ignored), 51-76 ms per hook call; bar restarted (pid 10196), no errors in the log, 6.7% of one core while animating; this session's file already shows "Running command" from the new PreToolUse hook.
+- Not verified: the live bar on screen (it is excluded from screenshots), a real permission prompt, real Codex session. Not committed.
+
+## 2026-12-02 18:00 - media-controller 0.31.0: tap the crab for model / context
+- Request: user asked to add the tap-to-show model and context view from the reference video.
+- Actions: backed up glass-media-bar.py, VERSION and ~/.claude/statusline.ps1 to versions\media-controller\v0.30.0\. statusline.ps1 writes agent-status\claude-<sid>.info (model, effort, context used/size/%, cost, lines +/-). glass-media-bar.py reads it, tap toggles an info view for 8 s. agent-status.py end also removes the .info. VERSION 0.31.0, CHANGELOG. Restarted the bar.
+- Result: offline render of the info view (real data, a 82% example, no-data and Codex cases) looks right; this session's .info is written by the status line; bar restarted (pid 9104), no errors in the log.
+- Not verified: an actual tap on the live bar (not visible to screenshots). Not committed.
+
+## 2026-12-02 18:12 - media-controller 0.32.0: Clawd with 15 moods (ported from ClaudeBar)
+- Request: user found the crab too plain and asked for the source with the emotes from the video.
+- Actions: searched the web; closest match is ClaudeBar (github.com/DanielIbraev/claude-touch-bar, MIT). Downloaded Clawd.swift, ClaudeWidgets.swift, Theme.swift and LICENSE to media-controller\third_party\claudebar\ (read in full, reference only, not run). New media-controller\clawd.py (port, MIT notice). glass-media-bar.py: Clawd replaces the old sprite, mood mapping from session state, tap = info view + poke, calmer frame rate when idle. VERSION 0.32.0, CHANGELOG, README licence line. Restarted the bar.
+- Result: all 15 moods rendered offline and look like the ClaudeBar sprite; state cards render; bar restarted (pid 10888), no errors; 4.9% of one core while Clawd animates (steady state).
+- Not verified: taps on the live bar, music/charging/limit-based pokes. Missed step: glass-media-bar.py 0.31.0 was not copied to versions\ before this change (0.30.0 copy exists). Not committed.
+
+## 2026-12-02 18:43 - media-controller 0.33.0: Clawd merged with the Claude usage card
+- Request: user asked to merge the Clawd card with the bar below; chose the Claude usage card.
+- Actions: backed up glass-media-bar.py, clawd.py, VERSION to versions\media-controller\v0.32.0\. glass-media-bar.py: usage rows split into _draw_usage_body, new _crab_card / crab_card_height / usage_incident, render_agents takes the usage view, App.draw / layout_height / on_press updated. VERSION 0.33.0, CHANGELOG. Restarted the bar.
+- Result: offline render of merged card (working, info view, done with an incident, usage off) looks right; bar restarted (pid 19852), no new errors; about 8% of one core while Clawd animates (was 4.9% with the smaller card).
+- Not verified: the live bar on screen (excluded from screenshots), taps on the live bar. Not committed.
+
+## 2026-12-03 08:08 - media-controller 0.34.0: livelier Clawd animations
+- Request: user found Clawd still short on animation and less lively than the reference video.
+- Actions: re-read the reference video at 8 fps (crops of the crab, D:\Downloads\glassbar-reference\reference.mp4) to list its moves. Backed up clawd.py and glass-media-bar.py to versions\media-controller\v0.33.0\. clawd.py: idle shuffle, working startle "!" + steam puffs + typing cursor (spinner removed), needs "?" + foot tap, done squash-and-jump hops + confetti + checkered flag. glass-media-bar.py: happy (Done) mood lasts 8 s. VERSION 0.34.0, CHANGELOG. Restarted the bar.
+- Result: offline frame sheets of idle / working / needs / done look as intended; merged card render fine; bar restarted, no new errors; about 8% of one core while Clawd animates (same as 0.33.0).
+- Not verified: the live bar on screen (excluded from screenshots). Not committed.
+
+## 2026-12-03 08:30 - media-controller 0.35.0: hammer, long legs, shrug
+- Request: user pointed out (screenshots from the reference video) that Clawd hammers while working and has longer legs, then that the "Needs you" pose only lacks a shrug.
+- Actions: clawd.py: body rows 0-6 with 3-pixel legs, hammer raise/strike (ClaudeBar's hammer pixels) with impact sparks while working, shrug pose for attention, "?" moved right. glass-media-bar.py: CRAB_TEXT_X moved right (21.5 sprite pixels + 8). VERSION 0.35.0, CHANGELOG. Restarted the bar.
+- Result: offline frames of working (hammer up/down), needs (shrug) and the merged card look right; bar restarted (pids 3640/8288), no errors; 8.3% of one core while animating.
+- Missed step: clawd.py 0.34.0 was not copied to versions\ before this change (v0.33.0 copy exists; the 0.34.0 changes are described in CHANGELOG). Not verified on the live screen. Not committed.
+
+## 2026-12-03 08:37 - media-controller 0.36.0: video proportions, bigger Clawd, smooth hammer swing
+- Request: user said the animation still did not match the video and the crab's proportions were wrong; the hammer had only two poses and should show the whole swing; bigger crab allowed (or give him his own side of the row); body should tilt and the hammer should pause on impact to feel heavy.
+- Actions: extracted all 736 frames of the reference video and measured the crab (ASCII pink masks, crops of ready and working frames). Backed up clawd.py, glass-media-bar.py, VERSION to versions\media-controller\v0.35.0\. clawd.py: new 16 x 11 grid, hammer_angle() / _hammer_cells() (rasterised hammer at any angle, cached per degree), lean (1-pixel shear), hit-stop, impact flash. glass-media-bar.py: CRAB_H 56, CLAWD_P 3.2, CRAB_TEXT_X, layer width, title/subtitle/info rows centred on the row. VERSION 0.36.0, CHANGELOG. Restarted the bar.
+- Result: frame-by-frame render of one swing shows lift, hold, 5 strike frames, impact; merged card renders fine; bar restarted (pids 24052/29804), no errors; 10.9% of one core while animating at 20 fps (was ~8% with the smaller crab).
+- Not verified: the live bar on screen. On battery the animation runs at 4 fps (anim_fps_battery), so the swing will look choppy there. Not committed.
+
+## 2026-12-03 09:24 - media-controller 0.38.0: Clawd v2 (official proportions, scenes per activity)
+- Request: user wanted whole-body tilt, lower hammer/hand, better body/leg proportions; then the official Clawd proportions (reference image); approved the v2 hammer and asked for more scenes like the references (laptop typing, detective with magnifier, headphones with notes, thought bubble, chef with pan = "Noodling").
+- Actions: hand-placed v1 working frames (draw-working.py) went through two review rounds, then replaced by clawd-art\draw-v2.py: crab() with unit-aligned whole-body tilt, props as pixel stamps, 21 tags (147 frames) written to clawd.ase (40 x 28). clawd_art.py: new canvas constants (ANCHOR_X, FEET, ART_SCALE), art placed by its left arm and feet. glass-media-bar.py: CRAB_H 66, CRAB_TEXT_X, mood per activity (TYPING_ACTS / SEARCH_ACTS / COOKING_VERBS / thinking), jam while music plays (MEDIA_PLAYING set in tick), fallback to "working" for the code Clawd. 0.37.1 copies rebuilt in versions\media-controller\v0.37.1\ by reverting these edits (files were edited before the copy again), plus the 0.37.1 clawd.ase and make-template.py; make-template.py, draw-working.py and two preview GIFs removed from clawd-art\. README in clawd-art rewritten. VERSION 0.38.0, CHANGELOG. Restarted the bar.
+- Result: zoomed renders of every new scene and of the cards (thinking, typing, searching, hammer, needs, done, idle with music) look right; bar restarted (pids 33456/3604), no errors, 9.2% of one core.
+- Not verified: the live bar on screen; LibreSprite still has the old 28 x 17 file open (saving there would overwrite the new file). The libresprite MCP zoom call from earlier never returned. Not committed.
+
+## 2026-12-03 09:31 - media-controller 0.38.1: fixes from the live-bar video
+- Request: user recorded the live bar (D:\Tools\desktop-tweaks\672f2f6d-ec16-4785-a851-75c62083604a.mp4, 21 s) and asked if it looks right.
+- Actions: extracted frames (1 fps sheet + zoomed crops). Seen: scenes switch with the activity as intended (searching, typing, hammer); hammer + impact flash overlapped the state text; impact flash a big white block; magnifier looked like a white ball. draw-v2.py: new LENS stamp, brown handle, hammer handle 6, smaller impact star; glass-media-bar.py: CRAB_TEXT_X +8, crab layer clipped at the text. clawd.ase rewritten. VERSION 0.38.1, CHANGELOG. Restarted the bar.
+- Result: zoomed renders of the fixed frames look right; bar restarted (pids 2652/7368), no errors.
+- Missed step: no copy of the 0.38.0 files was taken before these edits; versions\media-controller\v0.38.0\NOTE.txt lists exactly what changed. Not verified on the live screen. Not committed.
+
+## 2026-12-17 21:05 — lid-gpu-saver 0.3.6: timeout lệnh ngoài thật sự hoạt động
+- Yêu cầu: user hỏi lỗi hôm qua, mở máy lên thì cực kỳ lag như bị khóa xung; đồng ý sửa.
+- Chẩn đoán: log + Event Log 2026-12-16 07:58-08:08 (resume Modern Standby khi đang dùng pin, Windows rất chậm; 08:06:31 cắm sạc, `powercfg /overlaysetactive OVERLAY_SCHEME_MAX` treo, worker LidGpuSaver treo theo nên máy kẹt ở Best power efficiency; user khởi động lại 08:07:48). Không có sự kiện Kernel-Processor-Power 37. Chi tiết trong known-issues.md.
+- Thực hiện: backup versions\lid-gpu-saver\v0.3.5\ (src, exe, config, README, VERSION); src\Controllers.cs Run(): đọc stdout/stderr bất đồng bộ, quá 15 s thì kill và ghi log `command timeout`; Program.Version/VERSION 0.3.6; CHANGELOG; known-issues. Test harness ở scratchpad; update.ps1 chạy với quyền admin.
+- Kết quả: lệnh treo 40 s bị kill đúng sau 15,0 s, tiến trình con không còn sót; powercfg bình thường vẫn chạy (exit 0). LidGpuSaver v0.3.6 chạy (PID 29956, admin), profile AC áp dụng (OVERLAY_SCHEME_MAX exit 0), status.json version 0.3.6.
+- Chưa kiểm chứng: trường hợp powercfg treo thật trên máy (chưa tái hiện được); vì sao powercfg treo sau resume. Dòng "RECOVERY: lifted 30 per-process CPU cap(s)" lúc khởi động chỉ đếm các job riêng còn tồn tại (đã gỡ cap trước đó), không phải cap bị kẹt.

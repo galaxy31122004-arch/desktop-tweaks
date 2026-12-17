@@ -1,4 +1,4 @@
-﻿// Lid GPU Saver - entry point: hidden window for power notifications, tray icon, CLI test modes.
+// Lid GPU Saver - entry point: hidden window for power notifications, tray icon, CLI test modes.
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -11,7 +11,7 @@ namespace LidGpuSaver
 {
     static class Program
     {
-        public const string Version = "0.3.5";
+        public const string Version = "0.3.6";
 
         [STAThread]
         static int Main(string[] args)

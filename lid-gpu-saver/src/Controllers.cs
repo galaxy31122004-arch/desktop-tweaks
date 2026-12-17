@@ -90,6 +90,8 @@ namespace LidGpuSaver
             return s.Length > 200 ? s.Substring(0, 200) + "..." : s;
         }
 
+        const int RunTimeoutMs = 15000;
+
         public static int Run(string exe, string args, out string output)
         {
             output = "";
@@ -102,10 +104,19 @@ namespace LidGpuSaver
                 };
                 using (var p = Process.Start(psi))
                 {
-                    var err = p.StandardError.ReadToEndAsync();
-                    string o = p.StandardOutput.ReadToEnd();
-                    if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } output = "timeout"; return -1; }
-                    output = o + " " + err.Result;
+                    // Both streams are read in the background: a blocking ReadToEnd waited for the child to
+                    // exit, so the timeout never fired and a hung powercfg froze the worker for good.
+                    var outT = p.StandardOutput.ReadToEndAsync();
+                    var errT = p.StandardError.ReadToEndAsync();
+                    if (!p.WaitForExit(RunTimeoutMs))
+                    {
+                        try { p.Kill(); } catch { }
+                        output = "timeout after " + (RunTimeoutMs / 1000) + " s, killed";
+                        Log.Write("command timeout: " + System.IO.Path.GetFileName(exe) + " " + args + " (killed after " + (RunTimeoutMs / 1000) + " s)");
+                        return -1;
+                    }
+                    p.WaitForExit();   // lets the async readers drain
+                    output = (outT.Wait(2000) ? outT.Result : "") + " " + (errT.Wait(2000) ? errT.Result : "");
                     return p.ExitCode;
                 }
             }
